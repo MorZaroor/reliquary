@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -28,7 +28,7 @@ cpSync(reader, path.join(appDir, "native", "reader", "reliquary-reader"));
 chmodSync(path.join(appDir, "native", "reader", "reliquary-reader"), 0o755);
 writeFileSync(
   path.join(appDir, "package.json"),
-  JSON.stringify({ name: "reliquary", productName: "Reliquary", version: "0.1.0", main: "dist/main.cjs" }, null, 2),
+  JSON.stringify({ name: "reliquary", productName: "Reliquary", version: JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).version, main: "dist/main.cjs" }, null, 2),
 );
 
 const binary = path.join(out, "reliquary");
