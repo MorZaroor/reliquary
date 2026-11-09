@@ -1,0 +1,36 @@
+{
+  "name": "reliquary",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Personal Path of Exile 2 stash mirror and price ledger. Read-only.",
+  "main": "dist/main.cjs",
+  "type": "module",
+  "dependencies": {
+    "electron": "^33.4.11",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "sql.js": "^1.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "@types/react": "^18.3.20",
+    "@types/react-dom": "^18.3.6",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "esbuild": "^0.25.4",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "wait-on": "^8.0.3"
+  },
+  "scripts": {
+    "dev": "npm run build:electron && concurrently -k -n vite,electron,main \"vite\" \"wait-on tcp:127.0.0.1:5173 dist/main.cjs && RELIQUARY_DEV=1 electron .\" \"node scripts/build-electron.mjs --watch\"",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build:renderer": "vite build",
+    "build": "npm run build:electron && npm run build:renderer",
+    "package": "node scripts/package-linux.mjs",
+    "start": "electron .",
+    "test": "tsx --test src/core/*.test.ts src/app/*.test.ts src/pricing/*.test.ts src/secrets/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit"
+  }
+}

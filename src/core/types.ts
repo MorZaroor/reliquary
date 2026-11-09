@@ -1,0 +1,168 @@
+export type ScanMode = "manual" | "on_open" | "on_open_and_dirty" | "on_open_notify_dirty";
+export type RateMode = "conservative" | "balanced" | "custom";
+export type Strategy = "auto" | "ninja" | "trade_full" | "trade_simple";
+export type ResolvedStrategy = Exclude<Strategy, "auto">;
+export type NotificationMode = "in_app" | "desktop" | "desktop_sound";
+export type LifecycleMode = "manual" | "session" | "with_game";
+export type VaultView = "grid" | "table";
+export type ItemIcon = "tablet" | "currency" | "gear" | "unique" | "gem" | "map";
+export type Confidence = "high" | "medium" | "low";
+export type PriceSource = "ninja" | "trade2" | "fixture";
+
+export interface Hotkeys {
+  forceScan: string;
+  toggleWindow: string;
+  priceSelection: string;
+  panicHide: string;
+}
+
+export interface Settings {
+  scanMode: ScanMode;
+  pollIntervalMs: number;
+  rateMode: RateMode;
+  customDelayMs: number;
+  league: string;
+  separateLeagueDatabases: boolean;
+  defaultStrategy: Strategy;
+  hotkeys: Hotkeys;
+  notifications: NotificationMode;
+  lifecycle: LifecycleMode;
+  staleAfterHours: number;
+  view: VaultView;
+}
+
+export type LineGroup = "implicit" | "prefix" | "suffix" | "explicit" | "enchant";
+
+export interface ItemLine {
+  text: string;
+  values: number[];
+  tier?: number;
+  crafted?: boolean;
+  group?: LineGroup;
+}
+
+export interface ItemSnapshot {
+  instanceId: string;
+  priceKey: string;
+  tabId: string;
+  tabName: string;
+  tabPath: string[];
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  name: string;
+  baseType: string;
+  rarity: string;
+  itemClass: string;
+  ilvl: number;
+  stackSize: number;
+  identified: boolean;
+  corrupted: boolean;
+  implicits: ItemLine[];
+  lines: ItemLine[];
+  icon: ItemIcon;
+  tradeUrl?: string;
+}
+
+export interface StashTab {
+  id: string;
+  name: string;
+  path: string[];
+  cols: number;
+  rows: number;
+  color?: string;
+  kind?: string;
+  scanned?: boolean;
+}
+
+export interface StashSnapshot {
+  id: string;
+  league: string;
+  capturedAt: string;
+  tabs: StashTab[];
+  items: ItemSnapshot[];
+}
+
+export interface PriceQuote {
+  priceKey: string;
+  source: PriceSource;
+  strategy: ResolvedStrategy;
+  amount: number;
+  currency: string;
+  unitAmount: number;
+  divine: number | null;
+  exalted: number | null;
+  chaos: number | null;
+  confidence: Confidence;
+  listingCount: number;
+  tradeUrl?: string;
+  linesUsed: string[];
+  linesSkipped: string[];
+  pricedAt: string;
+  note?: string;
+}
+
+export interface QueueJob {
+  id: string;
+  instanceId: string;
+  name: string;
+  strategy: ResolvedStrategy;
+  status: "waiting" | "running" | "done" | "error" | "stopped";
+  error?: string;
+}
+
+export interface Toast {
+  id: string;
+  text: string;
+  at: string;
+}
+
+export interface AppState {
+  settings: Settings;
+  mode: "fixture" | "linux";
+  sample: boolean;
+  stashOpen: boolean;
+  readerMessage: string | null;
+  scanning: boolean;
+  dirty: boolean;
+  lastScanAt: string | null;
+  snapshot: StashSnapshot | null;
+  removed: ItemSnapshot[];
+  prices: Record<string, PriceQuote>;
+  queue: QueueJob[];
+  selectedIds: string[];
+  authed: boolean;
+  keyringAvailable: boolean | null;
+  toasts: Toast[];
+  leagues: string[];
+}
+
+export interface StashDiff {
+  added: ItemSnapshot[];
+  removed: ItemSnapshot[];
+  changed: ItemSnapshot[];
+  dirty: boolean;
+}
+
+export const DEFAULT_HOTKEYS: Hotkeys = {
+  forceScan: "CommandOrControl+Alt+R",
+  toggleWindow: "CommandOrControl+Alt+V",
+  priceSelection: "CommandOrControl+Alt+P",
+  panicHide: "CommandOrControl+Alt+H",
+};
+
+export const DEFAULT_SETTINGS: Settings = {
+  scanMode: "on_open_notify_dirty",
+  pollIntervalMs: 3000,
+  rateMode: "balanced",
+  customDelayMs: 2000,
+  league: "Standard",
+  separateLeagueDatabases: true,
+  defaultStrategy: "auto",
+  hotkeys: DEFAULT_HOTKEYS,
+  notifications: "in_app",
+  lifecycle: "manual",
+  staleAfterHours: 6,
+  view: "grid",
+};
