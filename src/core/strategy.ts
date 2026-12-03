@@ -7,6 +7,7 @@ function isTablet(item: ItemSnapshot): boolean {
 }
 
 export function resolveStrategy(item: ItemSnapshot, requested: Strategy): ResolvedStrategy {
+  if (item.rarity.toLowerCase() === "unique") return "trade_simple";
   if (requested !== "auto") return requested;
   if (isTablet(item)) return "trade_full";
   if (ninjaCategory(item)) return "ninja";

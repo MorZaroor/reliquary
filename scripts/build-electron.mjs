@@ -7,7 +7,7 @@ const shared = {
   platform: "node",
   format: "cjs",
   target: "node20",
-  external: ["electron", "sql.js"],
+  external: ["electron", "sql.js", "ws"],
   sourcemap: true,
   logLevel: "info",
 };
@@ -17,6 +17,7 @@ const ctx = await esbuild.context({
   entryPoints: {
     main: "src/main/index.ts",
     preload: "src/main/preload.ts",
+    "live-socket-preload": "src/main/live-socket-preload.ts",
   },
   outdir: "dist",
   outExtension: { ".js": ".cjs" },

@@ -80,6 +80,10 @@ export class VaultFiles {
 
   async load(league: string, separate: boolean): Promise<LeagueVault> {
     const file = this.databasePath(league, separate);
+    if (separate && !existsSync(file)) {
+      const shared = this.databasePath(league, false);
+      if (existsSync(shared)) return this.load(league, false);
+    }
     if (!existsSync(file)) return emptyVault();
     const db = await openDatabase(readFileSync(file));
     try {

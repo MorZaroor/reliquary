@@ -1,11 +1,12 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { ReliquaryBridge } from "../core/bridge.js";
-import type { AppState } from "../core/types.js";
+import type { AppState, LiveHit, LiveStatus } from "../core/types.js";
 
 const bridge: ReliquaryBridge = {
   getState: () => ipcRenderer.invoke("reliquary", "getState"),
   updateSettings: (patch) => ipcRenderer.invoke("reliquary", "updateSettings", patch),
   scanNow: () => ipcRenderer.invoke("reliquary", "scanNow"),
+  forceInventoryCheck: () => ipcRenderer.invoke("reliquary", "forceInventoryCheck"),
   select: (ids, mode) => ipcRenderer.invoke("reliquary", "select", { ids, mode }),
   enqueueSelected: (strategy) => ipcRenderer.invoke("reliquary", "enqueueSelected", strategy),
   enqueueItems: (ids, strategy) => ipcRenderer.invoke("reliquary", "enqueueItems", { ids, strategy }),
@@ -17,12 +18,31 @@ const bridge: ReliquaryBridge = {
   login: () => ipcRenderer.invoke("reliquary", "login"),
   logout: () => ipcRenderer.invoke("reliquary", "logout"),
   exportVault: (format) => ipcRenderer.invoke("reliquary", "exportVault", format),
-  listTradeLeagues: () => ipcRenderer.invoke("reliquary", "listTradeLeagues"),
+  listTradeLeagues: (refresh) => ipcRenderer.invoke("reliquary", "listTradeLeagues", refresh),
   openExternal: (url) => ipcRenderer.invoke("reliquary", "openExternal", url),
+  openItemTrade: (item) => ipcRenderer.invoke("reliquary", "openItemTrade", item),
+  startLiveWatch: () => ipcRenderer.invoke("reliquary", "startLiveWatch"),
+  stopLiveWatch: () => ipcRenderer.invoke("reliquary", "stopLiveWatch"),
+  clearLiveHits: (searchId) => ipcRenderer.invoke("reliquary", "clearLiveHits", searchId),
+  forceFetchLive: (searchId, listingId) => ipcRenderer.invoke("reliquary", "forceFetchLive", { searchId, listingId }),
+  travelToHideout: (token) => ipcRenderer.invoke("reliquary", "travelToHideout", token),
+  refreshTradeChallenge: () => ipcRenderer.invoke("reliquary", "refreshTradeChallenge"),
+  focusTradeChallenge: () => ipcRenderer.invoke("reliquary", "focusTradeChallenge"),
+  completeTradeChallenge: () => ipcRenderer.invoke("reliquary", "completeTradeChallenge"),
+  readGuide: (id) => ipcRenderer.invoke("reliquary", "readGuide", id),
+  readPassiveTree: () => ipcRenderer.invoke("reliquary", "readPassiveTree"),
+  fetchGuide: (id, url) => ipcRenderer.invoke("reliquary", "fetchGuide", { id, url }),
+  deleteGuide: (id) => ipcRenderer.invoke("reliquary", "deleteGuide", id),
+  saveGuideBuild: (id, variantId) => ipcRenderer.invoke("reliquary", "saveGuideBuild", { id, variantId }),
   onState(listener) {
     const wrapped = (_event: unknown, state: AppState) => listener(state);
     ipcRenderer.on("reliquary:state", wrapped);
     return () => ipcRenderer.removeListener("reliquary:state", wrapped);
+  },
+  onLive(listener) {
+    const wrapped = (_event: unknown, event: { type: "hit"; hit: LiveHit } | { type: "status"; status: LiveStatus }) => listener(event);
+    ipcRenderer.on("reliquary:live", wrapped);
+    return () => ipcRenderer.removeListener("reliquary:live", wrapped);
   },
 };
 

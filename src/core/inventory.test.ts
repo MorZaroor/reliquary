@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { quoteForItem } from "./inventory.js";
+import type { ItemSnapshot, PriceQuote } from "./types.js";
+
+function item(mods: { implicit?: string[]; lines?: string[] }, priceKey = "current"): ItemSnapshot {
+  const line = (text: string) => ({ text, values: [] as number[] });
+  return {
+    instanceId: "1",
+    priceKey,
+    tabId: "bag",
+    tabName: "Inventory",
+    tabPath: [],
+    x: 0,
+    y: 0,
+    w: 1,
+    h: 1,
+    name: "Gold Gloves",
+    baseType: "Gold Gloves",
+    rarity: "Magic",
+    itemClass: "Armours",
+    ilvl: 70,
+    stackSize: 1,
+    identified: true,
+    corrupted: false,
+    implicits: (mods.implicit ?? []).map(line),
+    lines: (mods.lines ?? []).map(line),
+    icon: "gear",
+  };
+}
+
+function quote(partial: Partial<PriceQuote> & Pick<PriceQuote, "priceKey" | "linesUsed" | "linesSkipped">): PriceQuote {
+  return {
+    source: "trade2",
+    strategy: "trade_full",
+    amount: 1,
+    currency: "exalted",
+    unitAmount: 1,
+    divine: null,
+    exalted: 1,
+    chaos: 0.03,
+    confidence: "medium",
+    listingCount: 2,
+    pricedAt: "2026-12-02T11:32:00.000Z",
+    ...partial,
+  };
+}
+
+test("an exact price still applies when only the line wording changed", () => {
+  const gloves = item({ lines: ["Gain 59 Life per enemy killed"] });
+  const prices = {
+    old: quote({ priceKey: "old", linesUsed: ["Gain 59 Life per Enemy Killed"], linesSkipped: [] }),
+  };
+  assert.equal(quoteForItem(gloves, prices)?.priceKey, "old");
+});
+
+test("a price that skipped mods is not reused", () => {
+  const waystone = item({ lines: ["-7% maximum Player Resistances", "10% more Pack size", "25% more Waystones found in Area"] });
+  const prices = {
+    old: quote({
+      priceKey: "old",
+      linesUsed: ["-7% maximum Player Resistances"],
+      linesSkipped: ["10% more Pack size", "25% more Waystones found in Area"],
+      confidence: "low",
+    }),
+  };
+  assert.equal(quoteForItem(waystone, prices), undefined);
+});
+
+test("two exact prices for the same mods are left alone", () => {
+  const amber = item({ implicit: ["+15 to Strength"], lines: ["29% increased Spell Damage", "+16% to Chaos Resistance"] });
+  const prices = {
+    a: quote({ priceKey: "a", linesUsed: ["+15 to Strength", "29% increased Spell Damage", "+16% to Chaos Resistance"], linesSkipped: [] }),
+    b: quote({ priceKey: "b", linesUsed: ["+15 to Strength", "29% increased Spell Damage", "+16% to Chaos Resistance"], linesSkipped: [] }),
+  };
+  assert.equal(quoteForItem(amber, prices), undefined);
+});
+
+test("the price stored for the current item wins", () => {
+  const gloves = item({ lines: ["Gain 59 Life per enemy killed"] }, "current");
+  const prices = {
+    current: quote({ priceKey: "current", amount: 2, linesUsed: ["something else"], linesSkipped: ["nope"] }),
+    old: quote({ priceKey: "old", linesUsed: ["Gain 59 Life per enemy killed"], linesSkipped: [] }),
+  };
+  assert.equal(quoteForItem(gloves, prices)?.priceKey, "current");
+});

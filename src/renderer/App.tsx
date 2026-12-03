@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
 import { comparePriceDesc, formatQuote, snapshotWorth, summarizeWorth, tabLabel } from "../core/format";
-import type { AppState, Hotkeys, ItemLine, ItemSnapshot, LineGroup, PriceQuote, StashTab, Strategy, VaultView } from "../core/types";
-import { itemArt } from "./itemIcons";
+import type { AppState, Hotkeys, ItemSnapshot, PriceQuote, Settings, StashTab, Strategy, VaultView } from "../core/types";
+import { displayName, ItemHover, ItemMark, ItemThumb, LineGroups } from "./itemCard";
+import { guideById, guideTitleFromUrl, parseGuideUrl } from "../core/guides";
+import type { SavedGuide } from "../core/types";
+import { GuidePage } from "./GuidePage";
+import { InventoryPage } from "./InventoryPage";
+import { LivePage } from "./LivePage";
+
+const LIVE_WIP = true;
 
 const api = bridge();
 
@@ -11,7 +18,10 @@ type ItemSelect = (id: string, event: PickEvent, order: string[]) => void;
 
 export function App() {
   const [state, setState] = useState<AppState | null>(null);
-  const [page, setPage] = useState<"vault" | "settings">("vault");
+  const [page, setPage] = useState<"vault" | "settings" | "live" | "inventory" | "guides">("vault");
+  const [guideDraft, setGuideDraft] = useState("");
+  const [addingGuide, setAddingGuide] = useState(false);
+  const [guideError, setGuideError] = useState<string | null>(null);
   const [tabId, setTabId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [rarity, setRarity] = useState("any");
@@ -20,12 +30,21 @@ export function App() {
   const [strategy, setStrategy] = useState<Strategy>("auto");
   const [hover, setHover] = useState<{ item: ItemSnapshot; x: number; y: number } | null>(null);
   const [tradeLeagues, setTradeLeagues] = useState<string[]>([]);
+  const [leaguesRefreshing, setLeaguesRefreshing] = useState(false);
   const anchor = useRef<string | null>(null);
 
   useEffect(() => api.onState(setState), []);
-  useEffect(() => {
-    void api.listTradeLeagues().then(setTradeLeagues).catch(() => setTradeLeagues([]));
+  const refreshTradeLeagues = useCallback((refresh = false) => {
+    setLeaguesRefreshing(true);
+    void api
+      .listTradeLeagues(refresh)
+      .then(setTradeLeagues)
+      .catch(() => setTradeLeagues([]))
+      .finally(() => setLeaguesRefreshing(false));
   }, []);
+  useEffect(() => {
+    refreshTradeLeagues();
+  }, [refreshTradeLeagues]);
   const showHover = useCallback((item: ItemSnapshot | null, x = 0, y = 0) => {
     setHover(item ? { item, x, y } : null);
   }, []);
@@ -78,6 +97,38 @@ export function App() {
   const unpricedHere = tabItems.filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
   const unpricedAll = (state.snapshot?.items ?? []).filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
   const hoverQuote = hover ? state.prices[hover.item.priceKey] : undefined;
+  const guides = state.settings.guides ?? [];
+  const activeGuide = guideById(guides, state.settings.activeGuideId);
+
+  function addGuide(raw: string) {
+    const url = parseGuideUrl(raw);
+    if (!url) {
+      setGuideError("Paste a mobalytics.gg PoE 2 build link.");
+      return;
+    }
+    const existing = guides.find((guide) => guide.url === url);
+    if (existing) {
+      setPage("guides");
+      setAddingGuide(false);
+      setGuideError(null);
+      void api.updateSettings({ activeGuideId: existing.id });
+      return;
+    }
+    const guide: SavedGuide = { id: crypto.randomUUID(), url, title: guideTitleFromUrl(url) };
+    setPage("guides");
+    setAddingGuide(false);
+    setGuideDraft("");
+    setGuideError(null);
+    void api.updateSettings({ guides: [...guides, guide], activeGuideId: guide.id });
+  }
+
+  function closeGuide(id: string) {
+    if (!state) return;
+    void api.deleteGuide(id);
+    const next = guides.filter((guide) => guide.id !== id);
+    const activeGuideId = state.settings.activeGuideId === id ? next.at(-1)?.id ?? null : state.settings.activeGuideId;
+    void api.updateSettings({ guides: next, activeGuideId });
+  }
 
   return (
     <div className="app">
@@ -86,24 +137,59 @@ export function App() {
           <p className="mark">Reliquary</p>
           <h1>Stash ledger</h1>
         </div>
-        <label>
+        <label className="league-field">
           League
-          <select
-            value={state.settings.league}
-            onChange={(event) => void api.updateSettings({ league: event.target.value })}
-          >
-            {[...new Set([state.settings.league, ...tradeLeagues])].map((league) => (
-              <option key={league} value={league}>{league}</option>
-            ))}
-          </select>
+          <span className="league-row">
+            <select
+              value={state.settings.league}
+              onChange={(event) => void api.updateSettings({ league: event.target.value })}
+            >
+              {[...new Set([state.settings.league, ...tradeLeagues])].map((league) => (
+                <option key={league} value={league}>{league}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`icon-button${leaguesRefreshing ? " spinning" : ""}`}
+              aria-label="Refresh league list"
+              title="Refresh league list"
+              disabled={leaguesRefreshing}
+              onClick={() => refreshTradeLeagues(true)}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+                <path
+                  fill="currentColor"
+                  d="M17.65 6.35A7.96 7.96 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"
+                />
+              </svg>
+            </button>
+          </span>
         </label>
         <Status state={state} />
         <button className="primary" onClick={() => void api.scanNow()} disabled={state.scanning}>
           {state.scanning ? "Scanning" : "Scan stash"}
         </button>
         <button className={page === "vault" ? "on" : ""} onClick={() => setPage("vault")}>Vault</button>
+        <button type="button" className={`wip${page === "live" ? " on" : ""}`} disabled={LIVE_WIP} title={LIVE_WIP ? "Live search is work in progress" : undefined}>
+          Live {LIVE_WIP && <span className="wip-badge">WIP</span>}
+        </button>
+        <button className={page === "inventory" ? "on" : ""} onClick={() => setPage("inventory")}>Inventory</button>
+        <button className={page === "guides" ? "on" : ""} onClick={() => setPage("guides")}>Guides</button>
         <button className={page === "settings" ? "on" : ""} onClick={() => setPage("settings")}>Settings</button>
       </header>
+      {state.tradeGate?.active && (
+        <div className="trade-gate-banner" role="alert">
+          <div>
+            <strong>Trade verification required</strong>
+            <p className="muted">{state.tradeGate.detail ?? "Complete the Cloudflare check in the popup window."}</p>
+          </div>
+          <button type="button" onClick={() => void api.focusTradeChallenge()}>Show popup</button>
+          <button type="button" onClick={() => void api.refreshTradeChallenge()}>Refresh</button>
+          <button type="button" className="primary" onClick={() => void api.completeTradeChallenge()}>
+            I finished
+          </button>
+        </div>
+      )}
       {state.readerMessage && <Banner text={state.readerMessage} action="Preview with sample stash" onAction={() => void api.setSample(true)} />}
       {state.mode === "fixture" && (
         <div className="fixture-bar">
@@ -115,6 +201,54 @@ export function App() {
       )}
       {page === "settings" ? (
         <Settings state={state} />
+      ) : page === "inventory" ? (
+        <InventoryPage state={state} />
+      ) : page === "guides" ? (
+        <div className="guides-page">
+          <div className="guide-tabs">
+            {guides.map((guide) => (
+              <span key={guide.id} className={`guide-tab${state.settings.activeGuideId === guide.id ? " on" : ""}`}>
+                <button type="button" onClick={() => void api.updateSettings({ activeGuideId: guide.id })}>
+                  {guide.title}
+                </button>
+                <button type="button" aria-label={`Close ${guide.title}`} onClick={() => closeGuide(guide.id)}>×</button>
+              </span>
+            ))}
+            <button type="button" onClick={() => { setAddingGuide((open) => !open); setGuideError(null); }}>Add guide</button>
+            {addingGuide && (
+              <form className="guide-add" onSubmit={(event) => { event.preventDefault(); addGuide(guideDraft); }}>
+                <input
+                  value={guideDraft}
+                  placeholder="https://mobalytics.gg/poe-2/builds/…"
+                  onChange={(event) => setGuideDraft(event.target.value)}
+                  aria-label="Guide link"
+                />
+                <button type="submit" className="primary">Save</button>
+              </form>
+            )}
+            {guideError && <span className="guide-error">{guideError}</span>}
+          </div>
+          {activeGuide ? (
+            <GuidePage
+              guide={activeGuide}
+              onTitle={(title) => {
+                if (title === activeGuide.title) return;
+                void api.updateSettings({
+                  guides: guides.map((guide) => guide.id === activeGuide.id ? { ...guide, title } : guide),
+                });
+              }}
+            />
+          ) : (
+            <div className="guides-empty">
+              <h2>Guides</h2>
+              <p className="muted">Paste a Mobalytics PoE 2 build link. Reliquary keeps the guide on this machine.</p>
+            </div>
+          )}
+        </div>
+      ) : page === "live" && !LIVE_WIP ? (
+        <LivePage state={state} />
+      ) : page === "live" ? (
+        <div className="boot">Live search is not ready yet.</div>
       ) : (
         <div className="workspace">
           <aside>
@@ -250,136 +384,6 @@ function Worth({ title, summary }: { title: string; summary: ReturnType<typeof s
   );
 }
 
-function irradiatedValue(item: ItemSnapshot): number | null {
-  const line = [...item.implicits, ...item.lines].find((entry) => /irradiat/i.test(entry.text));
-  const value = line?.values[0];
-  return value != null && value < 1000 ? value : null;
-}
-
-function displayName(item: ItemSnapshot): string {
-  if (item.icon === "tablet" && (item.name === "Generic Augment" || /irradiat/i.test(item.name) || irradiatedValue(item) != null)) {
-    return "Irradiated Tablet";
-  }
-  return item.name;
-}
-
-const MOD_LABELS: Record<string, string> = {
-  Irradiated: "Irradiated",
-  TowerAddIrradiatedToMapsImplicit: "Irradiated",
-  TowerMonsterEffectiveness1: "Monster effectiveness",
-  TowerExperienceGainIncrease1: "Experience gain",
-  TowerAdditionalStrongboxChance: "Strongbox chance",
-  TowerStoneCircleChance: "Stone circle chance",
-  TowerMagicPackIncrease1: "Magic packs",
-  TowerAdditionalSpiritChance: "Spirit chance",
-  TowerMapDroppedMapsIncrease: "Maps dropped",
-  TowerAdditionalShrineChance: "Shrine chance",
-  TowerRarePackIncrease1: "Rare packs",
-  TowerDroppedGoldIncrease1: "Gold found",
-  TowerAdditionalEssenceChance: "Essence chance",
-  TowerMonsterRarityIncrease1: "Monster rarity",
-  TowerDroppedItemRarityIncrease1: "Item rarity",
-  TowerAdditionalShrine1: "Additional shrine",
-  TowerAdditionalExileChance: "Exile chance",
-};
-
-const LINE_GROUPS: Array<{ id: LineGroup; label: string }> = [
-  { id: "implicit", label: "Implicit" },
-  { id: "prefix", label: "Prefix" },
-  { id: "suffix", label: "Suffix" },
-  { id: "explicit", label: "Explicit" },
-  { id: "enchant", label: "Enchant" },
-];
-
-function lineGroup(line: ItemLine, fallback: LineGroup): LineGroup {
-  return line.group ?? fallback;
-}
-
-function LineView({ line }: { line: ItemLine }) {
-  return (
-    <>
-      {line.crafted ? <span className="tier">C</span> : line.tier ? <span className="tier">T{line.tier}</span> : null}
-      {displayLine(line)}
-    </>
-  );
-}
-
-function LineGroups({ item }: { item: ItemSnapshot }) {
-  const tagged = [
-    ...item.implicits.map((line) => ({ ...line, group: lineGroup(line, "implicit") })),
-    ...item.lines.map((line) => ({ ...line, group: lineGroup(line, "explicit") })),
-  ];
-  const groups = LINE_GROUPS.map((group) => ({ ...group, lines: tagged.filter((line) => line.group === group.id) })).filter((group) => group.lines.length);
-  if (!groups.length) return <ul><li>No modifiers.</li></ul>;
-  return (
-    <div className="mod-groups">
-      {groups.map((group) => (
-        <section key={group.id} className={`mod-group ${group.id}`}>
-          <h3>{group.label}</h3>
-          <ul>
-            {group.lines.map((line, index) => (
-              <li key={`${group.id}-${index}`}><LineView line={line} /></li>
-            ))}
-          </ul>
-        </section>
-      ))}
-    </div>
-  );
-}
-
-function displayLine(line: { text: string; values: number[] }): string {
-  const label = MOD_LABELS[line.text] ?? line.text;
-  if (/\d/.test(label)) return label;
-  const shown = line.values.filter((value) => Math.abs(value) < 1000);
-  return shown.length ? `${label} ${shown.join(" / ")}` : label;
-}
-
-function ItemMark({ item }: { item: ItemSnapshot }) {
-  const [failed, setFailed] = useState(false);
-  const src = failed ? null : itemArt(displayName(item), item.baseType, item.rarity);
-  if (!src) {
-    if (item.icon === "tablet" && displayName(item) === "Irradiated Tablet") return <TabletGlyph value={irradiatedValue(item)} />;
-    return (
-      <>
-        <i className={`icon ${item.icon}`} />
-        <span>{item.stackSize > 1 ? item.stackSize : displayName(item)}</span>
-      </>
-    );
-  }
-  const badge = item.stackSize > 1 ? item.stackSize : item.icon === "tablet" ? irradiatedValue(item) : null;
-  return (
-    <span className="art">
-      <img src={src} alt="" draggable={false} onError={() => setFailed(true)} />
-      {badge != null && <b>{badge}</b>}
-    </span>
-  );
-}
-
-function ItemThumb({ item }: { item: ItemSnapshot }) {
-  const src = itemArt(displayName(item), item.baseType, item.rarity);
-  if (src) return <img className="thumb" src={src} alt="" />;
-  if (item.icon === "tablet" && displayName(item) === "Irradiated Tablet") return <TabletGlyph value={irradiatedValue(item)} />;
-  return null;
-}
-
-function TabletGlyph({ value }: { value: number | null }) {
-  return (
-    <span className="tablet-glyph" aria-hidden>
-      <svg viewBox="0 0 32 32">
-        <rect x="5" y="3" width="22" height="26" rx="3" fill="#2c3324" stroke="#d5e2a8" strokeWidth="1.4" />
-        <rect x="8" y="6" width="16" height="15" rx="1.5" fill="#171c13" />
-        <g fill="#d6e36a" transform="translate(16 13.5)">
-          <circle r="2" />
-          <path d="M0-3.1c1.7-2.4 4.2-2.2 3.6-.4-.5 1.5-2.2 1.3-3.6.4z" />
-          <path d="M2.7 1.6c2.9.2 3.4 2.8 1.6 3.2-1.5.4-2.3-1.2-1.6-3.2z" />
-          <path d="M-2.7 1.6c-2.9.2-3.4 2.8-1.6 3.2 1.5.4 2.3-1.2 1.6-3.2z" />
-        </g>
-      </svg>
-      {value != null && <b>{value}</b>}
-    </span>
-  );
-}
-
 function BossBoard({
   pages,
   items,
@@ -459,26 +463,6 @@ function Grid({
         </button>
       ))}
     </div>
-  );
-}
-
-function ItemHover({ item, x, y, price }: { item: ItemSnapshot; x: number; y: number; price: string | null }) {
-  const width = 320;
-  const left = Math.max(8, Math.min(x + 16, window.innerWidth - width - 8));
-  const top = y > window.innerHeight - 220 ? Math.max(8, y - 220) : Math.min(y + 16, window.innerHeight - 48);
-  const base = displayName(item) === item.baseType || item.baseType === "Generic Augment" ? null : item.baseType;
-  return (
-    <aside className="hover-card" style={{ left, top, width }}>
-      <p className={`rarity-${item.rarity.toLowerCase()}`}>{item.rarity}</p>
-      <h2><ItemThumb item={item} />{displayName(item)}</h2>
-      <p className="muted">
-        {base ? `${base} · ` : ""}ilvl {item.ilvl || "—"}
-        {item.corrupted ? " · corrupted" : ""}
-        {item.stackSize > 1 ? ` · stack ${item.stackSize}` : ""}
-      </p>
-      <LineGroups item={item} />
-      {price && <p className="price">{price}</p>}
-    </aside>
   );
 }
 
@@ -610,6 +594,12 @@ function Settings({ state }: { state: AppState }) {
       <label>Stale after (hours)
         <input type="number" min={1} value={settings.staleAfterHours} onChange={(event) => void api.updateSettings({ staleAfterHours: Number(event.target.value) })} />
       </label>
+      <label>Inventory watch
+        <select value={settings.inventoryWatch} onChange={(event) => void api.updateSettings({ inventoryWatch: event.target.value as Settings["inventoryWatch"] })}>
+          <option value="off">Off</option>
+          <option value="auto_map">Auto while mapping (when detected)</option>
+        </select>
+      </label>
       <label>Notifications
         <select value={settings.notifications} onChange={(event) => void api.updateSettings({ notifications: event.target.value as AppState["settings"]["notifications"] })}>
           <option value="in_app">In the app</option>
@@ -638,7 +628,11 @@ function Settings({ state }: { state: AppState }) {
         <button onClick={() => download(state, "json")}>Export JSON</button>
         <button onClick={() => download(state, "csv")}>Export CSV</button>
       </div>
-      <p className="muted">Keyring: {state.keyringAvailable == null ? "checking" : state.keyringAvailable ? "available" : "unavailable, session stays in memory only"}.</p>
+      <p className="muted">
+        Trade login is saved between restarts in the OS keyring or an encrypted file in your Reliquary data folder.
+        {" "}
+        {state.keyringAvailable == null ? "Checking secure storage…" : state.keyringAvailable ? "Secure storage is available." : "Secure storage was unavailable at last check — sign in once; Reliquary still tries to restore the session on launch."}
+      </p>
     </form>
   );
 }

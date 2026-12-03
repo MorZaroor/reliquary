@@ -5,6 +5,7 @@ export type ResolvedStrategy = Exclude<Strategy, "auto">;
 export type NotificationMode = "in_app" | "desktop" | "desktop_sound";
 export type LifecycleMode = "manual" | "session" | "with_game";
 export type VaultView = "grid" | "table";
+export type InventoryWatchMode = "off" | "auto_map";
 export type ItemIcon = "tablet" | "currency" | "gear" | "unique" | "gem" | "map";
 export type Confidence = "high" | "medium" | "low";
 export type PriceSource = "ninja" | "trade2" | "fixture";
@@ -29,6 +30,45 @@ export interface Settings {
   lifecycle: LifecycleMode;
   staleAfterHours: number;
   view: VaultView;
+  liveSearches: LiveSearch[];
+  inventoryWatch: InventoryWatchMode;
+  inventoryDropThreshold: number;
+  guides: SavedGuide[];
+  activeGuideId: string | null;
+}
+
+export interface LiveSearch {
+  id: string;
+  name: string;
+  url: string;
+  /** How many new listings to fetch automatically before the list is cleared. */
+  fetchLimit: number;
+}
+
+export interface SavedGuide {
+  id: string;
+  url: string;
+  title: string;
+}
+
+export interface LiveHit {
+  id: string;
+  searchId: string;
+  searchName: string;
+  listingId: string;
+  itemName: string;
+  price: string;
+  ilvl: number | null;
+  lines: string[];
+  token: string | null;
+  fetched: boolean;
+  at: string;
+}
+
+export interface LiveStatus {
+  searchId: string;
+  status: "connecting" | "live" | "error" | "stopped";
+  detail?: string;
 }
 
 export type LineGroup = "implicit" | "prefix" | "suffix" | "explicit" | "enchant";
@@ -110,12 +150,29 @@ export interface QueueJob {
   strategy: ResolvedStrategy;
   status: "waiting" | "running" | "done" | "error" | "stopped";
   error?: string;
+  lane?: "stash" | "inventory";
 }
 
 export interface Toast {
   id: string;
   text: string;
   at: string;
+}
+
+export interface TradeGateState {
+  active: boolean;
+  detail?: string;
+  triggerUrl?: string;
+}
+
+export interface InventoryState {
+  watching: boolean;
+  inMap: boolean | null;
+  stashUiOpen: boolean;
+  snapshot: StashSnapshot | null;
+  removedHistory: ItemSnapshot[];
+  message: string | null;
+  forcePending: boolean;
 }
 
 export interface AppState {
@@ -136,6 +193,8 @@ export interface AppState {
   keyringAvailable: boolean | null;
   toasts: Toast[];
   leagues: string[];
+  tradeGate?: TradeGateState;
+  inventory: InventoryState;
 }
 
 export interface StashDiff {
@@ -158,11 +217,26 @@ export const DEFAULT_SETTINGS: Settings = {
   rateMode: "balanced",
   customDelayMs: 2000,
   league: "Standard",
-  separateLeagueDatabases: true,
+  separateLeagueDatabases: false,
   defaultStrategy: "auto",
   hotkeys: DEFAULT_HOTKEYS,
   notifications: "in_app",
   lifecycle: "manual",
   staleAfterHours: 6,
   view: "grid",
+  liveSearches: [],
+  inventoryWatch: "auto_map",
+  inventoryDropThreshold: 2,
+  guides: [],
+  activeGuideId: null,
+};
+
+export const DEFAULT_INVENTORY_STATE: InventoryState = {
+  watching: false,
+  inMap: null,
+  stashUiOpen: false,
+  snapshot: null,
+  removedHistory: [],
+  message: null,
+  forcePending: false,
 };

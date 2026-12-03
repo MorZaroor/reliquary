@@ -60,15 +60,21 @@ export function spawnRunner(): Runner {
 const SERVICE = "reliquary";
 const ACCOUNT = "trade-session";
 
+const LINUX_SECRET_TOOL = "/usr/bin/secret-tool";
+
 export class CommandSecretStore implements SecretStore {
   constructor(
     private readonly platform: NodeJS.Platform = process.platform,
     private readonly run: Runner = spawnRunner(),
   ) {}
 
+  private linuxTool(): string {
+    return LINUX_SECRET_TOOL;
+  }
+
   async available(): Promise<boolean> {
     if (this.platform === "linux") {
-      const result = await this.run("secret-tool", ["--version"]);
+      const result = await this.run(this.linuxTool(), ["--version"]);
       return result.code === 0;
     }
     if (this.platform === "darwin") {
@@ -80,7 +86,7 @@ export class CommandSecretStore implements SecretStore {
 
   async get(): Promise<string | null> {
     if (this.platform === "linux") {
-      const result = await this.run("secret-tool", ["lookup", "service", SERVICE, "account", ACCOUNT]);
+      const result = await this.run(this.linuxTool(), ["lookup", "service", SERVICE, "account", ACCOUNT]);
       if (result.code !== 0) return null;
       return result.stdout.trim() || null;
     }
@@ -95,7 +101,7 @@ export class CommandSecretStore implements SecretStore {
   async set(value: string): Promise<void> {
     if (this.platform === "linux") {
       const result = await this.run(
-        "secret-tool",
+        this.linuxTool(),
         ["store", "--label=Reliquary trade session", "service", SERVICE, "account", ACCOUNT],
         value,
       );
@@ -121,7 +127,7 @@ export class CommandSecretStore implements SecretStore {
 
   async clear(): Promise<void> {
     if (this.platform === "linux") {
-      await this.run("secret-tool", ["clear", "service", SERVICE, "account", ACCOUNT]);
+      await this.run(this.linuxTool(), ["clear", "service", SERVICE, "account", ACCOUNT]);
       return;
     }
     if (this.platform === "darwin") {

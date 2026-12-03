@@ -25,6 +25,10 @@ test("strategy sends tablets and rares to trade and currency to ninja", () => {
   assert.equal(resolveStrategy(tablet, "auto"), "trade_full");
   assert.equal(resolveStrategy(orb, "auto"), "ninja");
   assert.equal(resolveStrategy(unique, "auto"), "trade_simple");
+  const namedUnique = { ...unique, lines: [{ text: "Creates Consecrated Ground on use", values: [] }] };
+  assert.equal(resolveStrategy(namedUnique, "auto"), "trade_simple");
+  assert.equal(resolveStrategy(namedUnique, "trade_full"), "trade_simple");
+  assert.equal(resolveStrategy(namedUnique, "ninja"), "trade_simple");
   assert.equal(resolveStrategy(orb, "trade_full"), "trade_full");
 });
 

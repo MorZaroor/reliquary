@@ -211,11 +211,12 @@ export function livePricer(options: LivePricerOptions): Pricer {
   const fetchImpl = options.fetchImpl ?? fetch;
   return {
     async price(item: ItemSnapshot, request: PriceRequest): Promise<PriceQuote> {
-      if (request.strategy === "ninja") {
+      const unique = item.rarity.toLowerCase() === "unique";
+      if (!unique && request.strategy === "ninja") {
         const listed = await ninjaQuote(fetchImpl, item, request);
         if (listed) return listed;
       }
-      const full = request.strategy === "trade_full" || (request.strategy === "ninja" && (item.lines.length > 0 || item.implicits.length > 0));
+      const full = !unique && (request.strategy === "trade_full" || (request.strategy === "ninja" && (item.lines.length > 0 || item.implicits.length > 0)));
       const strategy = full ? "trade_full" : request.strategy === "trade_simple" || request.strategy === "ninja" ? "trade_simple" : request.strategy;
       const rates = await loadExchange(fetchImpl, request.league, "Currency")
         .then((overview) => overview.rates)
@@ -237,7 +238,7 @@ export function livePricer(options: LivePricerOptions): Pricer {
       if (!found.price) {
         const searched = compared.matched.length;
         const skipped = compared.unmatched.length ? ` Skipped ${compared.unmatched.length} unmatched lines.` : "";
-        if (!found.count) throw new Error(`No listings in ${request.league}. Searched ${searched} lines.${skipped}`);
+        if (!found.count) throw new Error(full ? `No listings in ${request.league}. Searched ${searched} lines.${skipped}` : `No listings in ${request.league}.`);
         throw new Error(`Found ${found.count} listings in ${request.league}, but none had a price.`);
       }
       const stack = item.icon === "currency" ? Math.max(1, item.stackSize) : 1;
@@ -255,7 +256,7 @@ export function livePricer(options: LivePricerOptions): Pricer {
         listingCount: found.count,
         tradeUrl,
         linesUsed: full ? compared.matched.map((line) => line.text) : [],
-        linesSkipped: full ? compared.unmatched : item.lines.map((line) => line.text),
+        linesSkipped: full ? compared.unmatched : [],
         pricedAt: new Date().toISOString(),
         note: "Lowest current listing. Not a sold price.",
       };

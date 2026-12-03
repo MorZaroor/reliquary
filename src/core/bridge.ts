@@ -1,9 +1,13 @@
-import type { AppState, Settings, Strategy } from "./types.js";
+import type { GuideDocument } from "./guides.js";
+import type { SavedBuild } from "./buildFile.js";
+import type { PassiveTreeData } from "./passiveTree.js";
+import type { AppState, ItemSnapshot, LiveHit, LiveStatus, Settings, Strategy } from "./types.js";
 
 export interface ReliquaryBridge {
   getState(): Promise<AppState>;
   updateSettings(patch: Partial<Settings>): Promise<AppState>;
   scanNow(): Promise<AppState>;
+  forceInventoryCheck(): Promise<AppState>;
   select(ids: string[], mode?: "replace" | "toggle"): Promise<AppState>;
   enqueueSelected(strategy?: Strategy): Promise<AppState>;
   enqueueItems(ids: string[], strategy?: Strategy): Promise<AppState>;
@@ -15,7 +19,22 @@ export interface ReliquaryBridge {
   login(): Promise<AppState>;
   logout(): Promise<AppState>;
   exportVault(format: "json" | "csv"): Promise<string>;
-  listTradeLeagues(): Promise<string[]>;
+  listTradeLeagues(refresh?: boolean): Promise<string[]>;
   openExternal(url: string): Promise<void>;
+  openItemTrade(item: ItemSnapshot): Promise<void>;
+  startLiveWatch(): Promise<void>;
+  stopLiveWatch(): Promise<void>;
+  clearLiveHits(searchId: string): Promise<void>;
+  forceFetchLive(searchId: string, listingId: string): Promise<LiveHit>;
+  travelToHideout(token: string): Promise<void>;
+  refreshTradeChallenge(): Promise<void>;
+  focusTradeChallenge(): Promise<void>;
+  completeTradeChallenge(): Promise<boolean>;
+  readGuide(id: string): Promise<GuideDocument | null>;
+  readPassiveTree(): Promise<PassiveTreeData>;
+  fetchGuide(id: string, url: string): Promise<GuideDocument>;
+  deleteGuide(id: string): Promise<void>;
+  saveGuideBuild(id: string, variantId: string): Promise<SavedBuild>;
   onState(listener: (state: AppState) => void): () => void;
+  onLive(listener: (event: { type: "hit"; hit: LiveHit } | { type: "status"; status: LiveStatus }) => void): () => void;
 }

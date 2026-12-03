@@ -312,7 +312,7 @@ typedef struct {
     char item_class[48];
     char icon[16];
     int x, y, w, h, ilvl, stack, identified, corrupted, tab;
-    char mods[MAX_MODS][160];
+    char mods[MAX_MODS][240];
     int rolls[MAX_MODS][MAX_ROLLS];
     int nrolls[MAX_MODS];
     int implicit_mod[MAX_MODS];
@@ -868,6 +868,330 @@ static void push_mod(LiveItem *item, const char *text, const int *rolls, int nro
 
 #include "mod_catalog.inc"
 
+static unsigned char *mod_blob;
+static size_t mod_blob_len;
+static uint32_t mod_count;
+
+static uint32_t mod_u32(const unsigned char *p) {
+    uint32_t value;
+    memcpy(&value, p, 4);
+    return value;
+}
+
+static int32_t mod_i32(const unsigned char *p) {
+    int32_t value;
+    memcpy(&value, p, 4);
+    return value;
+}
+
+static int load_mod_lines(void) {
+    static int tried = 0;
+    if (tried) return mod_blob != NULL;
+    tried = 1;
+    char path[640];
+    path[0] = '\0';
+    char exe[512];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            snprintf(path, sizeof(path), "%s/mod_lines.dat", exe);
+        }
+    }
+    FILE *file = path[0] ? fopen(path, "rb") : NULL;
+    if (!file) file = fopen("native/reader/mod_lines.dat", "rb");
+    if (!file) return 0;
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return 0;
+    }
+    long size = ftell(file);
+    if (size < 16 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return 0;
+    }
+    unsigned char *buf = malloc((size_t)size);
+    if (!buf || fread(buf, 1, (size_t)size, file) != (size_t)size) {
+        free(buf);
+        fclose(file);
+        return 0;
+    }
+    fclose(file);
+    if (memcmp(buf, "MDL1", 4) != 0) {
+        free(buf);
+        return 0;
+    }
+    mod_count = mod_u32(buf + 4);
+    uint32_t index_off = mod_u32(buf + 8);
+    if (index_off != 16 || (size_t)index_off + (size_t)mod_count * 12 > (size_t)size) {
+        free(buf);
+        return 0;
+    }
+    mod_blob = buf;
+    mod_blob_len = (size_t)size;
+    return 1;
+}
+
+static int mod_id_cmp(const char *id, size_t id_len, uint32_t off, uint32_t len) {
+    if ((size_t)off + len > mod_blob_len) return -1;
+    size_t n = id_len < len ? id_len : len;
+    int cmp = memcmp(id, mod_blob + off, n);
+    if (cmp != 0) return cmp;
+    if (id_len < len) return -1;
+    if (id_len > len) return 1;
+    return 0;
+}
+
+static const unsigned char *find_mod_record(const char *id) {
+    if (!id || !id[0] || !load_mod_lines() || mod_count == 0) return NULL;
+    size_t id_len = strlen(id);
+    uint32_t lo = 0;
+    uint32_t hi = mod_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const unsigned char *entry = mod_blob + 16 + (size_t)mid * 12;
+        int cmp = mod_id_cmp(id, id_len, mod_u32(entry), mod_u32(entry + 4));
+        if (cmp == 0) return mod_blob + mod_u32(entry + 8);
+        if (cmp < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
+static unsigned char *mod_names;
+static size_t mod_names_len;
+static uint32_t mod_name_count;
+
+static int load_mod_names(void) {
+    static int tried = 0;
+    if (tried) return mod_names != NULL;
+    tried = 1;
+    char path[640];
+    path[0] = '\0';
+    char exe[512];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            snprintf(path, sizeof(path), "%s/mod_names.dat", exe);
+        }
+    }
+    FILE *file = path[0] ? fopen(path, "rb") : NULL;
+    if (!file) file = fopen("native/reader/mod_names.dat", "rb");
+    if (!file) return 0;
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return 0;
+    }
+    long size = ftell(file);
+    if (size < 16 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return 0;
+    }
+    unsigned char *buf = malloc((size_t)size);
+    if (!buf || fread(buf, 1, (size_t)size, file) != (size_t)size) {
+        free(buf);
+        fclose(file);
+        return 0;
+    }
+    fclose(file);
+    if (memcmp(buf, "MNM1", 4) != 0) {
+        free(buf);
+        return 0;
+    }
+    mod_name_count = mod_u32(buf + 4);
+    if (16 + (size_t)mod_name_count * 16 > (size_t)size) {
+        free(buf);
+        return 0;
+    }
+    mod_names = buf;
+    mod_names_len = (size_t)size;
+    return 1;
+}
+
+/* Skill indexes and passive hashes are names, not amounts. 0 when this handler has no name. */
+static int mod_name_copy(int handler, int value, char *out, size_t out_len) {
+    if (!load_mod_names() || out_len == 0) return 0;
+    int lo = 0;
+    int hi = (int)mod_name_count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        const unsigned char *row = mod_names + 16 + (size_t)mid * 16;
+        int row_handler = row[0];
+        int32_t row_value = mod_i32(row + 4);
+        if (row_handler < handler || (row_handler == handler && row_value < value)) lo = mid + 1;
+        else if (row_handler > handler || row_value > value) hi = mid - 1;
+        else {
+            uint32_t off = mod_u32(row + 8);
+            unsigned len = (unsigned)row[12] | ((unsigned)row[13] << 8);
+            if ((size_t)off + len > mod_names_len || len + 1 > out_len) return 0;
+            memcpy(out, mod_names + off, len);
+            out[len] = '\0';
+            return out[0] != '\0';
+        }
+    }
+    return 0;
+}
+
+static int mod_apply_handler(int value, int handler, char *out, size_t out_len, int show_sign) {
+    if (handler >= 31) {
+        if (mod_name_copy(handler, value, out, out_len)) return 1;
+    }
+    double number = value;
+    int places = 0;
+    int trim = 0;
+    switch (handler) {
+    case 1: number = -value; break;
+    case 2: number = value / 60.0; places = 2; trim = 1; break;
+    case 3: number = value / 60.0; break;
+    case 4: number = value / 60.0; places = 1; break;
+    case 5: number = value / 60.0; places = 2; break;
+    case 6: number = value / 60.0; places = 2; trim = 1; break;
+    case 7: number = value / 1000.0; places = 2; trim = 1; break;
+    case 8: number = value / 1000.0; break;
+    case 9: number = value / 1000.0; places = 1; break;
+    case 10: number = value / 1000.0; places = 2; break;
+    case 11: number = value / 1000.0; places = 2; trim = 1; break;
+    case 12: number = value / 100.0; break;
+    case 13: number = value / 100.0; places = 1; break;
+    case 14: number = value / 100.0; places = 2; break;
+    case 15: number = value / 100.0; places = 2; trim = 1; break;
+    case 16: number = -value / 100.0; break;
+    case 17: number = value / 10.0; break;
+    case 18: number = value / 10.0; places = 1; break;
+    case 19: number = value / 10.0; places = 1; trim = 1; break;
+    case 20: number = value * 2.0; break;
+    case 21: number = value * -2.0; break;
+    case 22: number = value * 20.0; break;
+    case 23: number = value / 10.0; places = 2; trim = 1; break;
+    case 24: number = value / 2.0; break;
+    case 25: number = value / 5.0; break;
+    case 26: number = value / 50.0; break;
+    case 27: number = value / 15.0; break;
+    case 28: number = value + 1.0; break;
+    case 29: number = value - 1.0; break;
+    case 30: number = value + 200.0; break;
+    default: number = value; break;
+    }
+    if (places <= 0) snprintf(out, out_len, "%s%d", show_sign && number >= 0 ? "+" : "", (int)(number >= 0 ? number + 0.5 : number - 0.5));
+    else {
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "%.*f", places, number);
+        if (trim) {
+            char *dot = strchr(tmp, '.');
+            if (dot) {
+                char *end = tmp + strlen(tmp);
+                while (end > dot && end[-1] == '0') *--end = '\0';
+                if (end > dot && end[-1] == '.') *--end = '\0';
+            }
+        }
+        snprintf(out, out_len, "%s%s", show_sign && tmp[0] != '-' ? "+" : "", tmp);
+    }
+    return 1;
+}
+
+static int mod_fill_template(const char *templ, const char numbers[][128], int nnumbers, char *out, size_t out_len) {
+    size_t used = 0;
+    for (const char *p = templ; *p && used + 1 < out_len; ) {
+        if (p[0] == '{' && p[1] >= '0' && p[1] <= '9' && p[2] == '}') {
+            int index = p[1] - '0';
+            const char *num = index < nnumbers ? numbers[index] : "";
+            for (const char *q = num; *q && used + 1 < out_len; q++) out[used++] = *q;
+            p += 3;
+            continue;
+        }
+        out[used++] = *p++;
+    }
+    out[used] = '\0';
+    return used > 0;
+}
+
+static const unsigned char *mod_need(const unsigned char *p, const unsigned char *end, size_t n) {
+    if (!p || p < mod_blob || p > end || (size_t)(end - p) < n) return NULL;
+    return p;
+}
+
+/* 1 when the id is in the table (lines may still be empty). -1 when it is not. */
+static int mod_lines_apply(LiveItem *item, const char *id, const int *rolls, int nrolls, int slot, int kind, int tier) {
+    const unsigned char *rec = find_mod_record(id);
+    const unsigned char *end = mod_blob + mod_blob_len;
+    if (!rec) return -1;
+    const unsigned char *p = mod_need(rec, end, 1);
+    if (!p) return -1;
+    int ngroups = *p++;
+    int pushed = 0;
+    for (int group = 0; group < ngroups; group++) {
+        p = mod_need(p, end, 1);
+        if (!p) return pushed ? 1 : 0;
+        int nvars = *p++;
+        int wrote = 0;
+        for (int var = 0; var < nvars; var++) {
+            p = mod_need(p, end, 1);
+            if (!p) return pushed ? 1 : 0;
+            int nstats = *p++;
+            char numbers[8][128];
+            int ok = nstats <= 8;
+            for (int stat = 0; stat < nstats; stat++) {
+                p = mod_need(p, end, 12);
+                if (!p) return pushed ? 1 : 0;
+                int roll = p[0];
+                int handler = p[1];
+                int format = p[2];
+                int negated = p[3];
+                int32_t minv = mod_i32(p + 4);
+                int32_t maxv = mod_i32(p + 8);
+                p += 12;
+                if (!ok) continue;
+                int value;
+                if (roll == 255) value = 0;
+                else if (roll >= nrolls) {
+                    ok = 0;
+                    continue;
+                } else value = rolls[roll];
+                int match = value >= minv && value <= maxv;
+                if (negated) match = !match;
+                if (!match) ok = 0;
+                else if (format == 2) numbers[stat][0] = '\0';
+                else mod_apply_handler(value, handler, numbers[stat], sizeof(numbers[stat]), format == 1);
+            }
+            p = mod_need(p, end, 2);
+            if (!p) return pushed ? 1 : 0;
+            int text_len = (int)p[0] | ((int)p[1] << 8);
+            p += 2;
+            p = mod_need(p, end, (size_t)text_len);
+            if (!p) return pushed ? 1 : 0;
+            if (ok && !wrote) {
+                char text[512];
+                int copy_len = text_len;
+                if ((size_t)copy_len >= sizeof(text)) copy_len = (int)sizeof(text) - 1;
+                memcpy(text, p, (size_t)copy_len);
+                text[copy_len] = '\0';
+                char line[240];
+                if (mod_fill_template(text, numbers, nstats, line, sizeof(line))) {
+                    char *start = line;
+                    while (*start) {
+                        char *nl = strchr(start, '\n');
+                        if (nl) *nl = '\0';
+                        if (start[0]) {
+                            push_mod(item, start, NULL, 0, 0, slot, kind, tier);
+                            pushed++;
+                        }
+                        if (!nl) break;
+                        start = nl + 1;
+                    }
+                    wrote = 1;
+                }
+            }
+            p += text_len;
+        }
+    }
+    return 1;
+}
+
 static int is_crafted_mod(const char *id, int kind, int32_t lo, int32_t hi) {
     int tier = 0;
     if (!id || (kind != 1 && kind != 2)) return 0;
@@ -975,6 +1299,7 @@ static void read_mods(pid_t pid, unsigned long mods, LiveItem *item) {
             int tier = 0;
             mod_tier_of(id, &tier);
             if (slot == 0) tier = 0;
+            if (mod_lines_apply(item, id, rolls, nrolls, slot, kind, tier) >= 0) continue;
             if (strcmp(stat, "LifeRegeneration") == 0 && nrolls >= 1) {
                 int tenths = (int)((rolls[0] * 10 + (rolls[0] < 0 ? -30 : 30)) / 60);
                 int frac = abs(tenths % 10);
@@ -2189,7 +2514,262 @@ static int decode_stash(pid_t pid, unsigned long image) {
     return emitted;
 }
 
-int main(void) {
+static int emit_inventory_meta(int stash_ui, int in_map_known, int in_map, LiveTab *tab, LiveItem *items, int nitems) {
+    char when[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    char *json = NULL;
+    size_t json_len = 0;
+    FILE *out = open_memstream(&json, &json_len);
+    if (!out) return 0;
+    fprintf(out, "{\"state\":\"inventory\",\"stashUiOpen\":%s,\"inMap\":", stash_ui ? "true" : "false");
+    if (!in_map_known) fputs("null", out);
+    else fputs(in_map ? "true" : "false", out);
+    fputs(",\"snapshot\":{\"id\":\"inventory\",\"league\":\"\",\"capturedAt\":", out);
+    json_string(out, when);
+  fputs(",\"tabs\":[{\"id\":\"inv-main\",\"name\":\"Inventory\",\"path\":[],\"cols\":", out);
+    fprintf(out, "%d,\"rows\":%d,\"color\":\"#6b6258\",\"kind\":\"page\",\"scanned\":true}],\"items\":[",
+            tab->cols, tab->rows);
+    for (int i = 0; i < nitems; i++) {
+        LiveItem *item = &items[i];
+        if (i) fputc(',', out);
+        fputs("{\"instanceId\":", out);
+        json_string(out, item->id);
+        fputs(",\"priceKey\":\"\",\"tabId\":\"inv-main\",\"tabName\":\"Inventory\",\"tabPath\":[],\"x\":", out);
+        fprintf(out, "%d,\"y\":%d,\"w\":%d,\"h\":%d,\"name\":", item->x, item->y, item->w, item->h);
+        json_string(out, item->name);
+        fputs(",\"baseType\":", out);
+        json_string(out, item->base);
+        fputs(",\"rarity\":", out);
+        json_string(out, item->rarity);
+        fputs(",\"itemClass\":", out);
+        json_string(out, item->item_class);
+        fprintf(out, ",\"ilvl\":%d,\"stackSize\":%d,\"identified\":%s,\"corrupted\":%s,\"implicits\":[",
+                item->ilvl, item->stack, item->identified ? "true" : "false", item->corrupted ? "true" : "false");
+        emit_mod_array(out, item, 1);
+        fputs("],\"lines\":[", out);
+        emit_mod_array(out, item, 0);
+        fputs("],\"icon\":", out);
+        json_string(out, item->icon);
+        fputc('}', out);
+    }
+    fputs("]}}", out);
+    fclose(out);
+    if (!json) return 0;
+    emit(json);
+    free(json);
+    return 1;
+}
+
+static int zone_skip(const char *name) {
+    static const char *skip[] = {
+        "MapPin", "MapButton", "MapDevice", "MapMod", "MapWindow", "MapIcon", "MapFrame",
+        "MapOverlay", "MapCheck", "MapHover", "MapTab", "MapSlot", "MapCraft", "MapStash",
+        "MapAddon", "MapBorder", "MapPanel", "MapHud", "MapMarker", "MapFragment", "MapKey",
+        "MapComplete", "MapObjective", "MapConsole", "MapBackground",
+    };
+    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
+        if (strncmp(name, skip[i], strlen(skip[i])) == 0) return 1;
+    }
+    return 0;
+}
+
+static int zone_token(const unsigned char *buf, size_t n, size_t i, char *out) {
+    if (i + 8 > n || buf[i] != 'M' || buf[i + 1] || buf[i + 2] != 'a' || buf[i + 3] || buf[i + 4] != 'p' || buf[i + 5]) return 0;
+    if (i >= 2) {
+        unsigned int prev = (unsigned int)buf[i - 2] | ((unsigned int)buf[i - 1] << 8);
+        if (prev >= 48 && prev < 127) return 0;
+    }
+    unsigned int head = (unsigned int)buf[i + 6] | ((unsigned int)buf[i + 7] << 8);
+    if (head < 'A' || head > 'Z') return 0;
+    size_t len = 0;
+    out[len++] = 'M';
+    out[len++] = 'a';
+    out[len++] = 'p';
+    for (size_t k = i + 6; k + 1 < n && len + 1 < 40; k += 2) {
+        unsigned int c = (unsigned int)buf[k] | ((unsigned int)buf[k + 1] << 8);
+        if (c == 0) {
+            out[len] = '\0';
+            return len >= 6;
+        }
+        int letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (!letter) return 0;
+        out[len++] = (char)c;
+    }
+    return 0;
+}
+
+static int detect_zone(pid_t pid, int *known, int *in_map) {
+    enum { ZONE_SLOTS = 512, ZONE_HITS = 40 };
+    *known = 0;
+    *in_map = 0;
+    typedef struct {
+        char name[40];
+        int count;
+    } ZoneSlot;
+    ZoneSlot *slots = calloc(ZONE_SLOTS, sizeof(ZoneSlot));
+    if (!slots) return 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(path, "r");
+    if (!maps) {
+        free(slots);
+        return 0;
+    }
+    int timed_out = 0;
+    int found = 0;
+    char line[1024];
+    while (!found && fgets(line, sizeof(line), maps)) {
+        if (past_deadline(&start)) {
+            timed_out = 1;
+            break;
+        }
+        if (strstr(line, "/") || strstr(line, "[")) continue;
+        unsigned long start_addr = 0;
+        unsigned long end_addr = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
+        if (strcmp(perms, "rw-p") != 0) continue;
+        if (start_addr < HEAP_LO || end_addr <= start_addr || end_addr > HEAP_HI) continue;
+        unsigned long size = end_addr - start_addr;
+        if (size < 0x10000 || size > 0x40000000UL) continue;
+        unsigned char *buf = malloc(1 << 20);
+        if (!buf) break;
+        for (unsigned long off = 0; !found && off < size; off += (1 << 20) - 64) {
+            if (past_deadline(&start)) {
+                timed_out = 1;
+                break;
+            }
+            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+            if (!read_mem(pid, start_addr + off, buf, want)) continue;
+            for (size_t i = 0; i + 8 <= want; i += 2) {
+                char name[40];
+                if (buf[i] != 'M' || !zone_token(buf, want, i, name) || zone_skip(name)) continue;
+                int slot = -1;
+                int empty = -1;
+                int lowest = 0;
+                for (int s = 0; s < ZONE_SLOTS; s++) {
+                    if (!slots[s].name[0]) {
+                        if (empty < 0) empty = s;
+                        continue;
+                    }
+                    if (strcmp(slots[s].name, name) == 0) slot = s;
+                    if (slots[s].count < slots[lowest].count) lowest = s;
+                }
+                if (slot < 0) slot = empty >= 0 ? empty : lowest;
+                if (slot != empty && empty < 0 && strcmp(slots[slot].name, name) != 0) {
+                    slots[slot].name[0] = '\0';
+                    slots[slot].count = 0;
+                }
+                if (!slots[slot].name[0]) snprintf(slots[slot].name, sizeof(slots[slot].name), "%s", name);
+                slots[slot].count++;
+                if (slots[slot].count >= ZONE_HITS) found = 1;
+            }
+        }
+        free(buf);
+    }
+    fclose(maps);
+    free(slots);
+    if (found) {
+        *known = 1;
+        *in_map = 1;
+        return 1;
+    }
+    if (!timed_out) {
+        *known = 1;
+        *in_map = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int decode_player_inventory(pid_t pid, unsigned long image) {
+    LiveItem *items = calloc(MAX_ITEMS, sizeof(LiveItem));
+    if (!items) return 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(path, "r");
+    if (!maps) {
+        free(items);
+        return 0;
+    }
+    unsigned long chosen = 0;
+    int chosen_count = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), maps)) {
+        if (past_deadline(&start)) break;
+        if (strstr(line, "/") || strstr(line, "[")) continue;
+        unsigned long start_addr = 0;
+        unsigned long end_addr = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
+        if (strcmp(perms, "rw-p") != 0) continue;
+        if (start_addr < HEAP_LO || end_addr <= start_addr || end_addr > HEAP_HI) continue;
+        unsigned long size = end_addr - start_addr;
+        if (size < 0x10000 || size > 0x40000000UL) continue;
+        unsigned char *buf = malloc(1 << 20);
+        if (!buf) break;
+        for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+            if (past_deadline(&start)) break;
+            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+            if (!read_mem(pid, start_addr + off, buf, want)) continue;
+            for (size_t i = 0; i + 8 <= want; i += 4) {
+                uint32_t width = 0;
+                uint32_t height = 0;
+                memcpy(&width, buf + i, 4);
+                memcpy(&height, buf + i + 4, 4);
+                if (width != 12 || height != 5) continue;
+                unsigned long container = start_addr + off + i - GRID_W_OFF;
+                if (!heap_ptr(container) || container == chosen) continue;
+                unsigned long sentinel = read_u64(pid, container + MAP_OFF);
+                if (!heap_ptr(sentinel)) continue;
+                unsigned long root = read_u64(pid, sentinel + 8);
+                if (!heap_ptr(root)) continue;
+                int mark = 0;
+                int added = walk_inventory(pid, image, container, 0, items, &mark, MAX_ITEMS);
+                if (added > chosen_count) {
+                    chosen = container;
+                    chosen_count = added;
+                }
+            }
+        }
+        free(buf);
+    }
+    fclose(maps);
+    if (!chosen || chosen_count <= 0) {
+        free(items);
+        return 0;
+    }
+    LiveTab tab;
+    memset(&tab, 0, sizeof(tab));
+    snprintf(tab.name, sizeof(tab.name), "Inventory");
+    tab.cols = 12;
+    tab.rows = 5;
+    tab.scanned = 1;
+    snprintf(tab.kind, sizeof(tab.kind), "page");
+    int nitems = 0;
+    walk_inventory(pid, image, chosen, 0, items, &nitems, MAX_ITEMS);
+    int in_map_known = 0;
+    int in_map = 0;
+    detect_zone(pid, &in_map_known, &in_map);
+    int ok = emit_inventory_meta(0, in_map_known, in_map, &tab, items, nitems);
+    free(items);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    int inventory_mode = 0;
+    int area_mode = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--inventory") == 0) inventory_mode = 1;
+        if (strcmp(argv[i], "--area") == 0) area_mode = 1;
+    }
     int pid = find_game_pid();
     if (!pid) {
         emit("{\"state\":\"closed\",\"reason\":\"game_not_running\"}");
@@ -2210,6 +2790,19 @@ int main(void) {
     }
     char comm[64];
     if (!read_comm((pid_t)pid, comm, sizeof(comm))) snprintf(comm, sizeof(comm), "game");
+    if (area_mode) {
+        int known = 0;
+        int in_map = 0;
+        detect_zone((pid_t)pid, &known, &in_map);
+        if (!known) emit("{\"state\":\"area\",\"inMap\":null}");
+        else printf("{\"state\":\"area\",\"inMap\":%s}\n", in_map ? "true" : "false");
+        return 0;
+    }
+    if (inventory_mode) {
+        if (decode_player_inventory((pid_t)pid, base)) return 0;
+        printf("{\"state\":\"probe\",\"message\":\"Could not read the main inventory grid. Stand in-game with your bags visible, then try Force check.\"}\n");
+        return 0;
+    }
     unsigned long vtable = base + ITEM_VIEW_RVA;
     unsigned long slot = read_u64((pid_t)pid, vtable);
     if (slot < base || slot >= base + IMAGE_SIZE) {

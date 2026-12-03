@@ -24,6 +24,7 @@ const appDir = path.join(out, "resources", "app");
 mkdirSync(path.join(appDir, "native", "reader"), { recursive: true });
 cpSync(path.join(root, "dist"), path.join(appDir, "dist"), { recursive: true });
 cpSync(path.join(root, "node_modules", "sql.js"), path.join(appDir, "node_modules", "sql.js"), { recursive: true });
+cpSync(path.join(root, "node_modules", "ws"), path.join(appDir, "node_modules", "ws"), { recursive: true });
 cpSync(reader, path.join(appDir, "native", "reader", "reliquary-reader"));
 chmodSync(path.join(appDir, "native", "reader", "reliquary-reader"), 0o755);
 writeFileSync(

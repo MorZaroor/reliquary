@@ -32,6 +32,10 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
       await app.scanNow();
       return app.getState();
     },
+    async forceInventoryCheck() {
+      await app.forceInventoryCheck();
+      return app.getState();
+    },
     async select(ids, mode) {
       app.select(ids, mode);
       return app.getState();
@@ -79,7 +83,66 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
     async openExternal(url) {
       window.open(url, "_blank", "noopener");
     },
-    async listTradeLeagues() {
+    async openItemTrade(item) {
+      const [{ buildTradeQuery }, { tradeQueryUrl }, { resolveStrategy }, { loadTradeStats }] = await Promise.all([
+        import("../pricing/match.js"),
+        import("../pricing/link.js"),
+        import("../core/strategy.js"),
+        import("../pricing/live.js"),
+      ]);
+      let stats: Awaited<ReturnType<typeof loadTradeStats>> = [];
+      try {
+        stats = await loadTradeStats();
+      } catch {
+        stats = [];
+      }
+      const current = app.getState();
+      const mode = resolveStrategy(item, current.settings.defaultStrategy) === "trade_full" ? "full" : "simple";
+      window.open(await tradeQueryUrl(current.settings.league, buildTradeQuery(item, stats, mode).query), "_blank", "noopener");
+    },
+    async startLiveWatch() {
+      throw new Error("Live search runs in the Reliquary window.");
+    },
+    async stopLiveWatch() {
+      return;
+    },
+    async clearLiveHits() {
+      return;
+    },
+    async forceFetchLive() {
+      throw new Error("Live search runs in the Reliquary window.");
+    },
+    async travelToHideout() {
+      throw new Error("Hideout travel runs in the Reliquary window.");
+    },
+    async refreshTradeChallenge() {
+      return;
+    },
+    async focusTradeChallenge() {
+      return;
+    },
+    async completeTradeChallenge() {
+      return false;
+    },
+    async readGuide() {
+      return null;
+    },
+    async readPassiveTree() {
+      throw new Error("The passive tree loads in the Reliquary window.");
+    },
+    async fetchGuide() {
+      throw new Error("Saving a guide runs in the Reliquary window.");
+    },
+    async deleteGuide() {
+      return;
+    },
+    async saveGuideBuild() {
+      throw new Error("Saving a build into the game runs in the Reliquary window.");
+    },
+    onLive() {
+      return () => undefined;
+    },
+    async listTradeLeagues(_refresh?: boolean) {
       const response = await fetch("https://www.pathofexile.com/api/trade2/data/leagues", {
         headers: { Accept: "application/json" },
       });

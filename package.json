@@ -1,7 +1,7 @@
 {
   "name": "reliquary",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Personal Path of Exile 2 stash mirror and price ledger. Read-only.",
   "main": "dist/main.cjs",
   "type": "module",
@@ -9,10 +9,12 @@
     "electron": "^33.4.11",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "sql.js": "^1.13.0"
+    "sql.js": "^1.13.0",
+    "ws": "^8.22.1"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",
+    "@types/ws": "^8.18.2",
     "@types/react": "^18.3.20",
     "@types/react-dom": "^18.3.6",
     "@vitejs/plugin-react": "^4.4.1",

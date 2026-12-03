@@ -13,7 +13,9 @@ import type {
   Strategy,
   Toast,
 } from "../core/types.js";
-import { DEFAULT_SETTINGS } from "../core/types.js";
+import { capHistory, diffInventory, quoteForItem, shouldAutoPriceInventoryItem } from "../core/inventory.js";
+import { withPriceKey } from "../core/fingerprint.js";
+import { DEFAULT_INVENTORY_STATE, DEFAULT_SETTINGS } from "../core/types.js";
 import type { Pricer } from "../pricing/pricer.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
 import type { StashSource } from "../reader/source.js";
@@ -35,6 +37,7 @@ export interface ReliquaryApp {
   subscribe(listener: (state: AppState) => void): () => void;
   updateSettings(patch: Partial<Settings>): Promise<void>;
   scanNow(): Promise<void>;
+  forceInventoryCheck(): Promise<void>;
   select(ids: string[], mode?: "replace" | "toggle"): void;
   enqueueSelected(strategy?: Strategy): Promise<void>;
   enqueueItems(ids: string[], strategy?: Strategy): Promise<void>;
@@ -59,6 +62,8 @@ export interface CreateAppOptions {
   tradeLinks?: (items: ItemSnapshot[], league: string) => Promise<ItemSnapshot[]>;
   /** Opens sign-in when a trade price needs a session. True means the session is ready. */
   ensureTradeLogin?: () => Promise<boolean>;
+  /** Waits while trade verification (e.g. Cloudflare) is in progress. */
+  waitForTrade?: () => Promise<void>;
 }
 
 function tabKey(path: string[], name: string): string {
@@ -102,6 +107,11 @@ function cloneState(state: AppState): AppState {
     removed: state.removed,
     toasts: state.toasts.map((toast) => ({ ...toast })),
     leagues: [...state.leagues],
+    inventory: {
+      ...state.inventory,
+      snapshot: state.inventory.snapshot,
+      removedHistory: state.inventory.removedHistory.map((item) => ({ ...item })),
+    },
   };
 }
 
@@ -136,6 +146,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     keyringAvailable: null,
     toasts: [],
     leagues: [options.settings?.league ?? DEFAULT_SETTINGS.league],
+    inventory: structuredClone(DEFAULT_INVENTORY_STATE),
   };
 
   function emit(): void {
@@ -300,8 +311,144 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     }
     emit();
     } finally {
+      await inventoryTick(false);
       ticking = false;
     }
+  }
+
+  function inventoryPriceIsUsable(item: ItemSnapshot): boolean {
+    const quote = quoteForItem(item, state.prices);
+    if (!quote || quote.linesSkipped.length > 0) return false;
+    if (item.rarity.toLowerCase() === "unique") return quote.strategy === "trade_simple" || quote.strategy === "ninja";
+    return true;
+  }
+
+  async function enqueueInventoryItems(items: ItemSnapshot[]) {
+    if (!items.length) return;
+    const pending = new Set(
+      state.queue.filter((job) => job.status === "waiting" || job.status === "running").map((job) => job.instanceId),
+    );
+    const chosen = state.settings.defaultStrategy;
+    const fresh = items.filter((item) => shouldAutoPriceInventoryItem(item) && !pending.has(item.instanceId) && !inventoryPriceIsUsable(item));
+    if (!fresh.length) return;
+    const needsTrade = fresh.some((item) => resolveStrategy(item, chosen) !== "ninja");
+    if (needsTrade && options.ensureTradeLogin) {
+      const signedIn = await options.ensureTradeLogin();
+      if (!signedIn) return;
+      state.authed = true;
+    }
+    const jobs: QueueJob[] = fresh.map((item) => ({
+      id: `q-inv-${item.instanceId}-${now()}`,
+      instanceId: item.instanceId,
+      name: item.name,
+      strategy: resolveStrategy(item, chosen),
+      status: "waiting",
+      lane: "inventory",
+    }));
+    const rest = state.queue.filter((job) => job.status !== "done" && job.status !== "stopped");
+    state.queue = [...jobs, ...rest];
+    emit();
+    await pump();
+  }
+
+  let lastZoneCheck = 0;
+
+  async function inventoryTick(force: boolean) {
+    const reader = activeReader();
+    if (!reader.pollInventory || state.sample) return;
+    const forceRun = force || state.inventory.forcePending;
+    if (!forceRun && state.settings.inventoryWatch === "off") {
+      state.inventory.watching = false;
+      return;
+    }
+    if (!forceRun && state.settings.inventoryWatch === "auto_map" && state.inventory.inMap !== true) {
+      const nowMs = Date.now();
+      if (nowMs - lastZoneCheck < 15000) {
+        state.inventory.watching = false;
+        state.inventory.message = "Auto watch is idle in the hideout. It turns on inside a map.";
+        return;
+      }
+      lastZoneCheck = nowMs;
+      try {
+        const zone = await reader.pollInventory(true);
+        if (zone.state === "inventory") state.inventory.inMap = zone.inMap;
+        if (state.inventory.inMap !== true) {
+          state.inventory.watching = false;
+          state.inventory.message = zone.state === "inventory"
+            ? "Auto watch is idle in the hideout. It turns on inside a map."
+            : zone.message;
+          emit();
+          return;
+        }
+      } catch (error) {
+        state.inventory.watching = false;
+        state.inventory.message = error instanceof Error ? error.message : "Could not tell whether you are in a map.";
+        emit();
+        return;
+      }
+    }
+    let poll;
+    try {
+      poll = await reader.pollInventory();
+    } catch (error) {
+      state.inventory.forcePending = false;
+      state.inventory.watching = false;
+      state.inventory.message = error instanceof Error ? error.message : "Inventory scan failed.";
+      emit();
+      return;
+    }
+    state.inventory.forcePending = false;
+    if (poll.state === "closed") {
+      state.inventory.message = null;
+      state.inventory.watching = false;
+      return;
+    }
+    if (poll.state === "probe" || poll.state === "error") {
+      state.inventory.message = poll.message;
+      state.inventory.watching = false;
+      return;
+    }
+    state.inventory.message = null;
+    state.inventory.stashUiOpen = poll.stashUiOpen;
+    state.inventory.inMap = poll.inMap;
+    lastZoneCheck = Date.now();
+    const paused = !forceRun && (poll.stashUiOpen || state.settings.inventoryWatch === "auto_map" && poll.inMap !== true);
+    if (paused) {
+      state.inventory.watching = false;
+      return;
+    }
+    state.inventory.watching = true;
+    if (!poll.snapshot) return;
+    const stamped: StashSnapshot = {
+      ...poll.snapshot,
+      league: state.settings.league,
+      items: poll.snapshot.items.map((item) => withPriceKey(item)),
+    };
+    const previous = state.inventory.snapshot;
+    const { added, removed } = diffInventory(previous, stamped);
+    state.inventory.snapshot = stamped;
+    if (removed.length) {
+      state.inventory.removedHistory = capHistory(
+        [...removed.map((item) => withPriceKey(item)), ...state.inventory.removedHistory],
+        100,
+      );
+    }
+    const becameIdentified = stamped.items.filter((item) => {
+      const prior = previous?.items.find((row) => row.instanceId === item.instanceId);
+      return item.identified && prior && !prior.identified;
+    });
+    const linesChanged = stamped.items.filter((item) => {
+      const prior = previous?.items.find((row) => row.instanceId === item.instanceId);
+      return prior != null && prior.priceKey !== item.priceKey;
+    });
+    const seen = new Set<string>();
+    const newItems = [...added, ...becameIdentified, ...linesChanged].filter((item) => {
+      if (seen.has(item.instanceId)) return false;
+      seen.add(item.instanceId);
+      return true;
+    });
+    emit();
+    if (newItems.length) await enqueueInventoryItems(newItems);
   }
 
   async function pump(): Promise<void> {
@@ -310,14 +457,18 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     cancel = false;
     try {
       while (!cancel) {
-        const job = state.queue.find((entry) => entry.status === "waiting");
+        const job =
+          state.queue.find((entry) => entry.status === "waiting" && entry.lane === "inventory")
+          ?? state.queue.find((entry) => entry.status === "waiting");
         if (!job) break;
         job.status = "running";
         emit();
-        const item = state.snapshot?.items.find((entry) => entry.instanceId === job.instanceId);
+        const item =
+          state.inventory.snapshot?.items.find((entry) => entry.instanceId === job.instanceId)
+          ?? state.snapshot?.items.find((entry) => entry.instanceId === job.instanceId);
         if (!item) {
           job.status = "error";
-          job.error = "That item is no longer in the scanned stash.";
+          job.error = job.lane === "inventory" ? "That item is no longer in your inventory." : "That item is no longer in the scanned stash.";
           emit();
           continue;
         }
@@ -330,6 +481,8 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
             authed: state.authed,
             signal: activeAbort.signal,
             beforeRequest: async () => {
+              if (cancel || activeAbort?.signal.aborted) throw new DOMException("The price check was stopped.", "AbortError");
+              await options.waitForTrade?.();
               if (cancel || activeAbort?.signal.aborted) throw new DOMException("The price check was stopped.", "AbortError");
               const ready = await limiter.waitTurn();
               if (!ready || cancel || activeAbort?.signal.aborted) throw new DOMException("The price check was stopped.", "AbortError");
@@ -352,6 +505,10 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
           job.error = error instanceof Error ? error.message : "Price check failed";
           const wait = /wait (\d+)s/.exec(job.error);
           if (wait) limiter.penalize(Number(wait[1]) * 1000);
+          if (job.lane === "inventory" && wait) {
+            job.status = "waiting";
+            job.error = `Retrying after the trade site wait (${wait[1]}s)`;
+          }
         } finally {
           activeAbort = null;
         }
@@ -414,6 +571,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
       emit();
     },
     scanNow,
+    forceInventoryCheck: () => inventoryTick(true),
     select(ids, mode = "replace") {
       if (mode === "toggle") {
         const next = new Set(state.selectedIds);

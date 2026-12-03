@@ -22,6 +22,11 @@ export function normalizeMod(text: string): string {
     .trim();
 }
 
+/** The trade catalog writes "1 Charm Slot". Item text writes "2 Charm Slots". */
+function looseMod(text: string): string {
+  return normalizeMod(text).replace(/\b([a-z]{4,})s\b/g, (word) => (/(?:ss|ous|os|is|us)$/.test(word) ? word : word.slice(0, -1)));
+}
+
 export function tradeStatType(line: ItemLine): string {
   if (line.crafted) return "crafted";
   if (line.group === "implicit") return "implicit";
@@ -51,7 +56,9 @@ export function matchLines(lines: ItemLine[], stats: StatEntry[]): { matched: Ma
   for (const line of lines) {
     const norm = normalizeMod(line.text);
     const type = tradeStatType(line);
-    const stat = catalog.find((entry) => entry.type === type && entry.norm === norm);
+    const stat =
+      catalog.find((entry) => entry.type === type && entry.norm === norm)
+      ?? catalog.find((entry) => entry.type === type && looseMod(entry.text) === looseMod(line.text));
     if (!stat) {
       unmatched.push(line.text);
       continue;
@@ -60,6 +67,12 @@ export function matchLines(lines: ItemLine[], stats: StatEntry[]): { matched: Ma
     matched.push({ id: stat.id, text: line.text, ...(window ?? {}) });
   }
   return { matched, unmatched };
+}
+
+/** The part of a unique that the name does not identify: which skill or passive it grants. */
+export function isVariantIdentity(text: string): boolean {
+  const norm = normalizeMod(text);
+  return /level of all .+ skills/.test(norm) || norm.startsWith("allocates ");
 }
 
 function pricedLines(item: ItemSnapshot): ItemLine[] {
@@ -91,25 +104,31 @@ export function buildTradeQuery(item: ItemSnapshot, stats: StatEntry[], mode: "f
     status: { option: "securable" },
     type: item.baseType || undefined,
   };
-  if (item.rarity.toLowerCase() === "unique" && item.name) query.name = item.name;
+  const unique = item.rarity.toLowerCase() === "unique";
+  if (unique && item.name) query.name = item.name;
   const rarity = item.rarity.toLowerCase();
   if (["normal", "magic", "rare", "unique"].includes(rarity)) {
     query.filters = { type_filters: { filters: { rarity: { option: rarity } } } };
   }
-  if (mode === "full") {
-    const { matched } = matchLines(pricedLines(item), stats);
-    if (matched.length) {
-      query.stats = [
-        {
-          type: "and",
-          filters: matched.map((line) => ({
-            id: line.id,
-            disabled: false as const,
-            ...(line.min != null && line.max != null ? { value: { min: line.min, max: line.max } } : {}),
-          })),
-        },
-      ];
-    }
+  const { matched } = matchLines(pricedLines(item), stats);
+  // A unique's name is the item. The exception is a line that names the skill or
+  // passive, because Prism of Belief (and an anoint) is not one item without it.
+  const chosen = unique
+    ? matched.filter((line) => isVariantIdentity(line.text))
+    : mode === "full"
+      ? matched
+      : [];
+  if (chosen.length) {
+    query.stats = [
+      {
+        type: "and",
+        filters: chosen.map((line) => ({
+          id: line.id,
+          disabled: false as const,
+          ...(line.min != null && line.max != null ? { value: { min: line.min, max: line.max } } : {}),
+        })),
+      },
+    ];
   }
   return { query, sort: { price: "asc" } };
 }

@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, globalShortcut, ipcMain, net, Notification, session, shell, type IpcMainInvokeEvent, type Session } from "electron";
+import { app, BrowserWindow, globalShortcut, ipcMain, Notification, safeStorage, session, shell, type IpcMainInvokeEvent, type Session } from "electron";
 import type { ReliquaryApp } from "../app/createApp.js";
 import { createReliquaryApp } from "../app/createApp.js";
 import { fixturePricer } from "../pricing/pricer.js";
@@ -11,26 +11,49 @@ import { tradeQueryUrl } from "../pricing/link.js";
 import { livePricer, loadTradeStats } from "../pricing/live.js";
 import { buildTradeQuery } from "../pricing/match.js";
 import { resolveStrategy } from "../core/strategy.js";
+import { fetchGuideDocument } from "./guideFetch.js";
+import { saveGuideBuild } from "./buildExport.js";
+import { deleteGuide, readGuide, writeGuide } from "./guideStore.js";
+import { readPassiveTree } from "./passiveTreeStore.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
 import { LinuxReaderSource } from "../reader/linuxSource.js";
 import { CommandSecretStore } from "../secrets/keyring.js";
+import { clearPersistedSession, loadPersistedSession, savePersistedSession } from "./tradeSession.js";
+import { requestHideoutTravel, watchLiveSearches, type LiveWatchControl } from "./liveWatch.js";
 import { VaultFiles } from "../store/sqlite.js";
 import type { AppState, ItemSnapshot, Settings, Strategy } from "../core/types.js";
 
-function appRoot(): string {
-  return app.getAppPath();
-}
+import { appRoot, distPath } from "./appRoot.js";
+import { closeLiveBrowserSocket } from "./liveBrowserSocket.js";
+import {
+  acquireTrade,
+  closeTradeChallenge,
+  completeTradeChallenge,
+  configureTradeGate,
+  focusTradeChallenge,
+  getTradeGateState,
+  refreshTradeChallenge,
+  setTradeGateParent,
+  tradeGateFetch,
+} from "./tradeGate.js";
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion,IntensiveWakeUpThrottling");
+
 const secrets = new CommandSecretStore();
 let memorySession: string | null = null;
+let liveControl: LiveWatchControl | null = null;
 let ledger: ReliquaryApp;
 let windowRef: BrowserWindow | null = null;
 let files: VaultFiles;
+let dataRoot = "";
 let seenToasts = new Set<string>();
 let leagueCache: { at: number; names: string[] } | null = null;
 
-async function listTradeLeagues(): Promise<string[]> {
-  if (leagueCache && Date.now() - leagueCache.at < 30 * 60 * 1000) return leagueCache.names;
-  const response = await fetch("https://www.pathofexile.com/api/trade2/data/leagues", {
+async function listTradeLeagues(refresh = false): Promise<string[]> {
+  if (!refresh && leagueCache && Date.now() - leagueCache.at < 30 * 60 * 1000) return leagueCache.names;
+  const response = await tradeGateFetch("https://www.pathofexile.com/api/trade2/data/leagues", {
     headers: {
       Accept: "application/json",
       "User-Agent": "Reliquary/0.1 (personal stash ledger)",
@@ -41,6 +64,20 @@ async function listTradeLeagues(): Promise<string[]> {
   if (!names.length) throw new Error("Could not load the trade league list.");
   leagueCache = { at: Date.now(), names };
   return names;
+}
+
+async function openItemTrade(payload: unknown): Promise<void> {
+  const item = payload as ItemSnapshot;
+  if (!item || typeof item !== "object" || !item.baseType && !item.name) throw new Error("That item could not be searched.");
+  const appState = ledger.getState();
+  let stats: Awaited<ReturnType<typeof loadTradeStats>> = [];
+  try {
+    stats = await loadTradeStats(tradeGateFetch);
+  } catch {
+    stats = [];
+  }
+  const mode = resolveStrategy(item, appState.settings.defaultStrategy) === "trade_full" ? "full" : "simple";
+  await openTradeLink(await tradeQueryUrl(appState.settings.league, buildTradeQuery(item, stats, mode).query));
 }
 
 async function openTradeLink(url: string): Promise<void> {
@@ -72,46 +109,32 @@ function stillOnLogin(url: string): boolean {
   }
 }
 
-async function tradeSessionSignedIn(jar: string): Promise<boolean | null> {
+async function refreshSession(): Promise<void> {
+  const keyring = await secrets.available();
+  const encrypted = safeStorageAvailable();
+  ledger.setKeyringAvailable(keyring || encrypted);
+  memorySession = await loadPersistedSession(secrets, dataRoot);
+  if (memorySession) {
+    const { syncTradeCookies } = await import("./liveBrowserSocket.js");
+    await syncTradeCookies(memorySession);
+  }
+  ledger.setAuthed(Boolean(memorySession));
+}
+
+function safeStorageAvailable(): boolean {
   try {
-    const response = await net.fetch("https://www.pathofexile.com/my-account", {
-      redirect: "manual",
-      headers: {
-        Accept: "text/html",
-        Cookie: jar,
-        "User-Agent": "Reliquary/0.1 (personal stash ledger)",
-      },
-    });
-    if (response.status === 401 || response.status === 403) return null;
-    const location = response.headers.get("location") ?? "";
-    if (response.status >= 300 && response.status < 400) return !/\/login(?:\/|$|\?)/.test(location);
-    return response.ok ? true : null;
+    return safeStorage.isEncryptionAvailable();
   } catch {
-    return null;
+    return false;
   }
 }
 
-async function refreshSession(): Promise<void> {
-  const available = await secrets.available();
-  ledger.setKeyringAvailable(available);
-  if (!available) return;
-  memorySession = await secrets.get();
-  if (!memorySession) {
-    ledger.setAuthed(false);
-    return;
-  }
-  const signedIn = await tradeSessionSignedIn(memorySession);
-  if (signedIn === false) {
-    memorySession = null;
-    await secrets.clear();
-    ledger.setAuthed(false);
-    return;
-  }
-  ledger.setAuthed(true);
+function withGate(state: AppState): AppState {
+  return { ...state, tradeGate: getTradeGateState() };
 }
 
 function publish(state: AppState): void {
-  windowRef?.webContents.send("reliquary:state", state);
+  windowRef?.webContents.send("reliquary:state", withGate(state));
   if (state.settings.notifications === "in_app") return;
   for (const toast of state.toasts) {
     if (seenToasts.has(toast.id)) continue;
@@ -217,7 +240,9 @@ async function login(): Promise<AppState> {
           .map((cookie) => `${cookie.name}=${cookie.value}`)
           .join("; ");
         memorySession = jar;
-        if (await secrets.available()) await secrets.set(jar);
+        await savePersistedSession(secrets, dataRoot, jar);
+        const { syncTradeCookies } = await import("./liveBrowserSocket.js");
+        await syncTradeCookies(jar);
         ledger.setAuthed(true);
         await loginSession.clearStorageData();
         loginWindow.close();
@@ -231,7 +256,7 @@ async function login(): Promise<AppState> {
 
 async function logout(): Promise<AppState> {
   memorySession = null;
-  await secrets.clear();
+  await clearPersistedSession(secrets, dataRoot);
   ledger.setAuthed(false);
   return ledger.getState();
 }
@@ -243,7 +268,7 @@ function createWindow(): void {
     title: "Reliquary",
     backgroundColor: "#16130f",
     webPreferences: {
-      preload: path.join(appRoot(), "dist", "preload.cjs"),
+      preload: distPath("preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -252,12 +277,26 @@ function createWindow(): void {
   if (process.env.RELIQUARY_DEV === "1") void windowRef.loadURL("http://127.0.0.1:5173");
   else void windowRef.loadFile(path.join(appRoot(), "dist", "renderer", "index.html"));
   if (ledger.getState().settings.lifecycle === "with_game") windowRef.hide();
+  setTradeGateParent(windowRef);
+  windowRef.on("close", () => {
+    liveControl?.stop();
+    liveControl = null;
+    closeLiveBrowserSocket();
+    closeTradeChallenge();
+  });
+  windowRef.on("closed", () => {
+    windowRef = null;
+  });
 }
+
+app.on("window-all-closed", () => {
+  app.quit();
+});
 
 async function handle(_event: IpcMainInvokeEvent, method: string, payload?: unknown): Promise<unknown> {
   switch (method) {
     case "getState":
-      return ledger.getState();
+      return withGate(ledger.getState());
     case "updateSettings":
       await ledger.updateSettings(payload as Settings);
       registerHotkeys(ledger.getState().settings);
@@ -265,6 +304,9 @@ async function handle(_event: IpcMainInvokeEvent, method: string, payload?: unkn
       return ledger.getState();
     case "scanNow":
       await ledger.scanNow();
+      return ledger.getState();
+    case "forceInventoryCheck":
+      await ledger.forceInventoryCheck();
       return ledger.getState();
     case "select": {
       const body = payload as { ids: string[]; mode?: "replace" | "toggle" };
@@ -301,10 +343,74 @@ async function handle(_event: IpcMainInvokeEvent, method: string, payload?: unkn
     case "exportVault":
       return ledger.exportVault(payload === "csv" ? "csv" : "json");
     case "listTradeLeagues":
-      return listTradeLeagues();
+      return listTradeLeagues(Boolean(payload));
     case "openExternal":
       await openTradeLink(String(payload ?? ""));
       return;
+    case "openItemTrade":
+      await openItemTrade(payload);
+      return;
+    case "startLiveWatch":
+      if (!cookieHeader()) await refreshSession();
+      if (!cookieHeader()) await beginLogin();
+      liveControl?.stop();
+      liveControl = watchLiveSearches({
+        searches: (ledger.getState().settings.liveSearches ?? []).map((search) => ({
+          ...search,
+          fetchLimit: Number.isFinite(search.fetchLimit) ? Math.max(0, search.fetchLimit) : 10,
+        })),
+        cookie: cookieHeader(),
+        onHit: (hit) => windowRef?.webContents.send("reliquary:live", { type: "hit", hit }),
+        onStatus: (status) => windowRef?.webContents.send("reliquary:live", { type: "status", status }),
+      });
+      return;
+    case "stopLiveWatch":
+      liveControl?.stop();
+      liveControl = null;
+      return;
+    case "clearLiveHits":
+      liveControl?.clear(String(payload ?? ""));
+      return;
+    case "forceFetchLive": {
+      const body = payload as { searchId?: string; listingId?: string } | null;
+      if (!liveControl) throw new Error("That live search is not running.");
+      return liveControl.force(String(body?.searchId ?? ""), String(body?.listingId ?? ""));
+    }
+    case "travelToHideout": {
+      const token = String(payload ?? "");
+      const cookie = cookieHeader();
+      if (!cookie) throw new Error("Sign in to the trade site first.");
+      await requestHideoutTravel(token, cookie);
+      return;
+    }
+    case "refreshTradeChallenge":
+      refreshTradeChallenge();
+      return withGate(ledger.getState());
+    case "focusTradeChallenge":
+      focusTradeChallenge();
+      return;
+    case "readGuide":
+      return readGuide(dataRoot, String(payload ?? ""));
+    case "readPassiveTree":
+      return readPassiveTree(dataRoot);
+    case "fetchGuide": {
+      const body = payload as { id?: string; url?: string } | null;
+      const id = String(body?.id ?? "");
+      const document = await fetchGuideDocument(String(body?.url ?? ""), windowRef);
+      writeGuide(dataRoot, id, document);
+      void readPassiveTree(dataRoot, true).catch(() => undefined);
+      return document;
+    }
+    case "deleteGuide":
+      deleteGuide(dataRoot, String(payload ?? ""));
+      return;
+    case "saveGuideBuild": {
+      const body = payload as { id?: string; variantId?: string } | null;
+      return saveGuideBuild(dataRoot, String(body?.id ?? ""), String(body?.variantId ?? ""));
+    }
+    case "completeTradeChallenge":
+      await completeTradeChallenge();
+      return withGate(ledger.getState());
     default:
       throw new Error(`Unknown call ${method}`);
   }
@@ -313,7 +419,7 @@ async function handle(_event: IpcMainInvokeEvent, method: string, payload?: unkn
 async function attachTradeLinks(items: ItemSnapshot[], league: string): Promise<ItemSnapshot[]> {
   let stats: Awaited<ReturnType<typeof loadTradeStats>> = [];
   try {
-    stats = await loadTradeStats();
+    stats = await loadTradeStats(tradeGateFetch);
   } catch {
     stats = [];
   }
@@ -323,15 +429,46 @@ async function attachTradeLinks(items: ItemSnapshot[], league: string): Promise<
   }));
 }
 
+function dataRootScore(dir: string): number {
+  const vault = path.join(dir, "vault.sqlite");
+  if (existsSync(vault)) {
+    try {
+      return 1_000_000 + statSync(vault).size;
+    } catch {
+      return 1_000_000;
+    }
+  }
+  const leaguesDir = path.join(dir, "leagues");
+  if (existsSync(leaguesDir)) return 100;
+  if (existsSync(path.join(dir, "settings.json"))) return 10;
+  return 0;
+}
+
+function resolveDataRoot(): string {
+  const primary = path.join(app.getPath("userData"), "reliquary");
+  const candidates = [
+    primary,
+    path.join(homedir(), ".config", "reliquary", "reliquary"),
+    path.join(homedir(), ".config", "Reliquary", "reliquary"),
+  ];
+  const ranked = [...new Set(candidates.map((dir) => path.resolve(dir)))]
+    .map((dir) => ({ dir, score: dataRootScore(dir) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score);
+  return ranked[0]?.dir ?? primary;
+}
+
+if (!app.isPackaged) app.setName("Reliquary");
+
 app.whenReady().then(async () => {
-  const dataRoot = path.join(app.getPath("userData"), "reliquary");
+  dataRoot = resolveDataRoot();
   files = new VaultFiles(dataRoot);
   await files.init();
   const settings = files.readSettings();
   const pricer =
     process.env.RELIQUARY_SAMPLE_PRICES === "1"
       ? fixturePricer()
-      : livePricer({ cookieHeader: () => cookieHeader() });
+      : livePricer({ cookieHeader: () => cookieHeader(), fetchImpl: tradeGateFetch });
   const reader =
     process.platform === "linux"
       ? new LinuxReaderSource(path.join(appRoot(), "native", "reader", "reliquary-reader"))
@@ -347,6 +484,19 @@ app.whenReady().then(async () => {
     saveSettings: async (next) => files.writeSettings(next),
     tradeLinks: attachTradeLinks,
     ensureTradeLogin,
+    waitForTrade: acquireTrade,
+  });
+  configureTradeGate({
+    parent: () => windowRef,
+    onJarUpdated: (jar) => {
+      memorySession = jar;
+      void savePersistedSession(secrets, dataRoot, jar).then(() => ledger.setAuthed(true));
+    },
+    onPause: () => {
+      liveControl?.stop();
+      liveControl = null;
+    },
+    emitUi: () => publish(ledger.getState()),
   });
   ledger.subscribe(publish);
   ledger.start();
@@ -364,5 +514,8 @@ app.whenReady().then(async () => {
 
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
+  liveControl?.stop();
+  closeTradeChallenge();
+  closeLiveBrowserSocket();
   ledger?.stop();
 });

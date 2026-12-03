@@ -35,6 +35,53 @@ test("a trade search link opens that search on the trade site", () => {
   );
 });
 
+test("a plural item line matches the trade site's singular stat", () => {
+  const matched = matchLines(
+    [{ text: "Has 2 Charm Slots", values: [2], group: "implicit" }],
+    [{ id: "implicit.stat_charm", text: "Has # Charm Slot", type: "implicit" }],
+  );
+  assert.equal(matched.unmatched.length, 0);
+  assert.equal(matched.matched[0]?.id, "implicit.stat_charm");
+});
+
+test("a unique search uses the name and not the mods", () => {
+  const source = buildFixture(0, "Standard").items.find((entry) => entry.instanceId === "unique-1");
+  assert.ok(source);
+  const item = {
+    ...source,
+    name: "Sanguis Heroum",
+    baseType: "Staunching Charm",
+    lines: [{ text: "Creates Consecrated Ground on use", values: [], group: "explicit" as const }],
+  };
+  const stats = [{ id: "explicit.stat_ground", text: "Creates Consecrated Ground on use", type: "explicit" }];
+  const simple = buildTradeQuery(item, stats, "simple");
+  const full = buildTradeQuery(item, stats, "full");
+  assert.equal(simple.query.name, "Sanguis Heroum");
+  assert.equal(simple.query.type, "Staunching Charm");
+  assert.equal(simple.query.stats, undefined);
+  assert.equal(full.query.name, "Sanguis Heroum");
+  assert.equal(full.query.stats, undefined);
+});
+
+test("a unique jewel is priced by name and by the skill it raises", () => {
+  const source = buildFixture(0, "Standard").items.find((entry) => entry.instanceId === "unique-1");
+  assert.ok(source);
+  const item = {
+    ...source,
+    name: "Prism of Belief",
+    baseType: "Diamond",
+    rarity: "Unique",
+    implicits: [],
+    lines: [{ text: "+1 to Level of all Dread Banner Skills", values: [], group: "explicit" as const }],
+  };
+  const stats = [{ id: "explicit.stat_banner", text: "+# to Level of all Dread Banner Skills", type: "explicit" }];
+  const query = buildTradeQuery(item, stats, "simple");
+  assert.equal(query.query.name, "Prism of Belief");
+  assert.equal(query.query.stats?.[0]?.filters[0]?.id, "explicit.stat_banner");
+  assert.equal(query.query.stats?.[0]?.filters[0]?.value?.min, 0);
+  assert.equal(query.query.stats?.[0]?.filters[0]?.value?.max, 2);
+});
+
 test("mod text normalizes numbers away", () => {
   assert.equal(normalizeMod("+92 to maximum Life"), normalizeMod("+80 to maximum Life"));
 });

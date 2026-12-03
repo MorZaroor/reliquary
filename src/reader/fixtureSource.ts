@@ -20,4 +20,11 @@ export class FixtureSource implements StashSource {
     if (!this.open) return { state: "closed" as const, reason: "stash_not_open" };
     return { state: "open" as const, snapshot: buildFixture(this.revision, this.league()) };
   }
+
+  async pollInventory() {
+    return {
+      state: "probe" as const,
+      message: "Inventory reads need the live game scanner.",
+    };
+  }
 }
