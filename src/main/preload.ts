@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { ReliquaryBridge } from "../core/bridge.js";
+import type { EconomyRefreshStep } from "../core/economy.js";
 import type { AppState, LiveHit, LiveStatus } from "../core/types.js";
 
 const bridge: ReliquaryBridge = {
@@ -31,6 +32,12 @@ const bridge: ReliquaryBridge = {
   completeTradeChallenge: () => ipcRenderer.invoke("reliquary", "completeTradeChallenge"),
   readGuide: (id) => ipcRenderer.invoke("reliquary", "readGuide", id),
   readPassiveTree: () => ipcRenderer.invoke("reliquary", "readPassiveTree"),
+  readClassBackdrop: (className) => ipcRenderer.invoke("reliquary", "readClassBackdrop", className),
+  readGroupRing: () => ipcRenderer.invoke("reliquary", "readGroupRing"),
+  readEconomy: (league, category) => ipcRenderer.invoke("reliquary", "readEconomy", { league, category }),
+  refreshEconomy: (league, category) => ipcRenderer.invoke("reliquary", "refreshEconomy", { league, category }),
+  refreshAllEconomy: (league) => ipcRenderer.invoke("reliquary", "refreshAllEconomy", { league }),
+  readEconomyItems: () => ipcRenderer.invoke("reliquary", "readEconomyItems"),
   fetchGuide: (id, url) => ipcRenderer.invoke("reliquary", "fetchGuide", { id, url }),
   deleteGuide: (id) => ipcRenderer.invoke("reliquary", "deleteGuide", id),
   saveGuideBuild: (id, variantId) => ipcRenderer.invoke("reliquary", "saveGuideBuild", { id, variantId }),
@@ -43,6 +50,11 @@ const bridge: ReliquaryBridge = {
     const wrapped = (_event: unknown, event: { type: "hit"; hit: LiveHit } | { type: "status"; status: LiveStatus }) => listener(event);
     ipcRenderer.on("reliquary:live", wrapped);
     return () => ipcRenderer.removeListener("reliquary:live", wrapped);
+  },
+  onEconomyRefresh(listener) {
+    const wrapped = (_event: unknown, step: EconomyRefreshStep) => listener(step);
+    ipcRenderer.on("reliquary:economy", wrapped);
+    return () => ipcRenderer.removeListener("reliquary:economy", wrapped);
   },
 };
 

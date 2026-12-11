@@ -9,7 +9,24 @@ export const GUIDE_SECTIONS = [
   "Quest Rewards",
 ] as const;
 
-/** A Mobalytics PoE 2 build page. Other pages on that site are not guides. */
+function pathParts(url: URL): string[] {
+  return url.pathname.split("/").filter(Boolean);
+}
+
+/** Catalog builds live at /poe-2/builds/{slug}. Profile builds live at /poe-2/profile/{author}/builds/{slug}. */
+function isGuidePath(parts: string[]): boolean {
+  if (parts[0] !== "poe-2") return false;
+  if (parts[1] === "builds") return parts.length >= 3;
+  return parts[1] === "profile" && Boolean(parts[2]) && parts[3] === "builds" && parts.length >= 5;
+}
+
+function buildSlug(parts: string[]): string | null {
+  const slug = parts[1] === "profile" ? parts[4] : parts[2];
+  if (!slug || slug === "index.html") return null;
+  return slug;
+}
+
+/** A Mobalytics PoE 2 build page, including a build posted on a profile. Other pages on that site are not guides. */
 export function parseGuideUrl(input: string): string | null {
   let url: URL;
   try {
@@ -18,10 +35,16 @@ export function parseGuideUrl(input: string): string | null {
     return null;
   }
   if (url.protocol !== "https:" || url.hostname !== "mobalytics.gg") return null;
-  const parts = url.pathname.split("/").filter(Boolean);
-  if (parts.length < 3 || parts[0] !== "poe-2" || parts[1] !== "builds") return null;
-  if (!parts[2] || parts[2] === "index.html") return null;
+  const parts = pathParts(url);
+  if (!isGuidePath(parts) || !buildSlug(parts)) return null;
   return url.toString();
+}
+
+/** The build's slug, whether the link is a catalog page or a profile page. */
+export function guideSlugFromUrl(url: string): string | null {
+  const allowed = parseGuideUrl(url);
+  if (!allowed) return null;
+  return buildSlug(pathParts(new URL(allowed)));
 }
 
 export function guideTitleFromUrl(url: string): string {

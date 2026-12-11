@@ -14,7 +14,9 @@ import { resolveStrategy } from "../core/strategy.js";
 import { fetchGuideDocument } from "./guideFetch.js";
 import { saveGuideBuild } from "./buildExport.js";
 import { deleteGuide, readGuide, writeGuide } from "./guideStore.js";
-import { readPassiveTree } from "./passiveTreeStore.js";
+import { readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
+import { readEconomyItems } from "./economyItems.js";
+import { readClassBackdrop, readGroupRing, readPassiveTree } from "./passiveTreeStore.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
 import { LinuxReaderSource } from "../reader/linuxSource.js";
 import { CommandSecretStore } from "../secrets/keyring.js";
@@ -293,7 +295,7 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 
-async function handle(_event: IpcMainInvokeEvent, method: string, payload?: unknown): Promise<unknown> {
+async function handle(event: IpcMainInvokeEvent, method: string, payload?: unknown): Promise<unknown> {
   switch (method) {
     case "getState":
       return withGate(ledger.getState());
@@ -393,6 +395,29 @@ async function handle(_event: IpcMainInvokeEvent, method: string, payload?: unkn
       return readGuide(dataRoot, String(payload ?? ""));
     case "readPassiveTree":
       return readPassiveTree(dataRoot);
+    case "readClassBackdrop":
+      return readClassBackdrop(dataRoot, String(payload ?? ""));
+    case "readGroupRing":
+      return readGroupRing(dataRoot);
+    case "readEconomy": {
+      const body = payload as { league?: string; category?: string } | null;
+      return readSavedEconomy(dataRoot, String(body?.league ?? ""), String(body?.category ?? ""));
+    }
+    case "refreshEconomy": {
+      const body = payload as { league?: string; category?: string } | null;
+      return refreshSavedEconomy(dataRoot, String(body?.league ?? ""), String(body?.category ?? ""));
+    }
+    case "refreshAllEconomy": {
+      const body = payload as { league?: string } | null;
+      const sender = event.sender;
+      return refreshAllSavedEconomy(dataRoot, String(body?.league ?? ""), {
+        onStep: (step) => {
+          if (!sender.isDestroyed()) sender.send("reliquary:economy", step);
+        },
+      });
+    }
+    case "readEconomyItems":
+      return readEconomyItems(dataRoot);
     case "fetchGuide": {
       const body = payload as { id?: string; url?: string } | null;
       const id = String(body?.id ?? "");

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { buildFileName, prepareBuildFile, type SavedBuild } from "../core/buildFile.js";
-import { parseGuideUrl, type GuideDocument } from "../core/guides.js";
+import { guideSlugFromUrl, type GuideDocument } from "../core/guides.js";
 import { readGuide, rememberGuideSource } from "./guideStore.js";
 
 const ENDPOINT = "https://mobalytics.gg/api/poe-2/v1/graphql/query";
@@ -43,9 +43,7 @@ function plannerDir(): string {
 }
 
 function guideSlug(url: string): string {
-  const allowed = parseGuideUrl(url);
-  if (!allowed) throw new Error("This guide has no build to save.");
-  const slug = new URL(allowed).pathname.split("/").filter(Boolean)[2];
+  const slug = guideSlugFromUrl(url);
   if (!slug) throw new Error("This guide has no build to save.");
   return slug;
 }
@@ -55,7 +53,7 @@ async function ask(query: string, variables: unknown): Promise<unknown> {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "User-Agent": "Reliquary/1.1 (personal stash ledger)",
+      "User-Agent": "Reliquary/1.2 (personal stash ledger)",
     },
     body: JSON.stringify({ query, variables }),
   });

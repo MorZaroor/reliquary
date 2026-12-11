@@ -6,9 +6,11 @@ Personal Path of Exile 2 desktop app. It keeps a local copy of your stash and in
 
 **Vault.** Scan the stash that is open in game. Reliquary stores that copy, shows what changed, and prices the items you select. Currency and simple uniques use poe.ninja. Tablets, rares, and anything whose lines change the price use the official trade site, at the pace you pick in Settings.
 
-**Inventory.** Watch the bag while you are mapping. Identified items are priced on their own. Currency is shown and never priced. Items under the chaos amount you set are marked so cheap drops stand out. Force check reads the bag immediately.
+**Inventory.** Watch the bag while you are mapping, and turn that watch off from the inventory page. Identified items are priced on their own. Currency is shown and never priced. Items under the chaos amount you set are marked so cheap drops stand out. Force check reads the bag immediately.
 
-**Guides.** Paste a Mobalytics PoE 2 build link. The guide is saved on this machine: gear in the in-game slot layout, skill gems, and a zoomable passive tree. Save to game writes the variant you are looking at into Path of Exile 2's build folder.
+**Guides.** Paste a Mobalytics PoE 2 build link, including a profile link. The guide is saved on this machine: gear in the in-game slot layout, skill gems, and a zoomable passive tree with the current ascendancy art. Save to game writes the variant you are looking at into Path of Exile 2's build folder.
+
+**Economy.** Browse poe.ninja prices for the league chosen in the app. Categories stay on the side. Refresh saves one category, and Refresh all saves every category one request at a time. Hover an item for its in-game text.
 
 Live search is still unfinished.
 

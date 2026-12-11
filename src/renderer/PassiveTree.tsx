@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
 import {
-  ascendancyShift,
+  ascendancyPlacement,
+  backdropFrameKey,
+  classDiscRadius,
+  classesAtStart,
   nodeSize,
+  ringRotation,
+  samePassiveName,
+  type ClassBackdrop,
   type PassiveTreeData,
+  type SpriteFrame,
   type TreeNode,
 } from "../core/passiveTree";
 
@@ -16,9 +23,13 @@ interface Camera {
 interface Shift {
   dx: number;
   dy: number;
+  scale: number;
   ascendancy: string | null;
   start: string | null;
 }
+
+/** The ornamental ring is a little larger than the portrait, so its metal sits outside the class starts. */
+const RING_OVERSHOOT = 1.36;
 
 const EMPTY: Camera = { scale: 0.2, x: 0, y: 0 };
 
@@ -40,18 +51,77 @@ function loadTree(): Promise<{ data: PassiveTreeData; image: HTMLImageElement }>
 }
 
 function layout(tree: PassiveTreeData, className: string, ascendancy: string): Shift {
-  const found = tree.classes.find((entry) => entry.name.toLowerCase() === className.toLowerCase());
-  const branch = found?.ascendancies.find((entry) => entry.name.toLowerCase() === ascendancy.toLowerCase()) ?? null;
-  const start = found ? tree.nodes.find((node) => node.id === found.start) : undefined;
+  const found = tree.classes.find((entry) => samePassiveName(entry.name, className));
+  const branch = found?.ascendancies.find((entry) => samePassiveName(entry.name, ascendancy)) ?? null;
   const ascendancyStart = branch ? tree.nodes.find((node) => node.id === branch.start) : undefined;
-  if (!start || !branch || !ascendancyStart) return { dx: 0, dy: 0, ascendancy: null, start: found?.start ?? null };
-  return { ...ascendancyShift(start, branch, ascendancyStart), ascendancy: branch.id, start: found?.start ?? null };
+  if (!found || !branch || !ascendancyStart) return { dx: 0, dy: 0, scale: 1, ascendancy: null, start: found?.start ?? null };
+  const points = tree.nodes.filter((node) => node.ascendancy === branch.id);
+  return { ...ascendancyPlacement(branch, ascendancyStart, points, classDiscRadius(discPoints(tree))), ascendancy: branch.id, start: found.start };
 }
 
 function place(node: TreeNode, shift: Shift): { x: number; y: number } | null {
   if (node.ascendancy && node.ascendancy !== shift.ascendancy) return null;
-  if (node.ascendancy) return { x: node.x + shift.dx, y: node.y + shift.dy };
+  if (node.ascendancy) return { x: node.x * shift.scale + shift.dx, y: node.y * shift.scale + shift.dy };
   return { x: node.x, y: node.y };
+}
+
+function drawnSize(node: TreeNode, shift: Shift): number {
+  return nodeSize(node.kind) * (node.ascendancy ? shift.scale : 1);
+}
+
+function discPoints(tree: PassiveTreeData): Array<{ x: number; y: number }> {
+  const seen = new Set<string>();
+  const points: Array<{ x: number; y: number }> = [];
+  for (const entry of tree.classes) {
+    if (seen.has(entry.start)) continue;
+    seen.add(entry.start);
+    const node = tree.nodes.find((item) => item.id === entry.start);
+    if (node) points.push(node);
+  }
+  return points;
+}
+
+function drawPortrait(
+  context: CanvasRenderingContext2D,
+  tree: PassiveTreeData,
+  className: string,
+  ascendancy: string,
+  image: HTMLImageElement,
+  frames: Record<string, SpriteFrame>,
+) {
+  const found = tree.classes.find((entry) => samePassiveName(entry.name, className));
+  if (!found) return;
+  const names = found.ascendancies.map((entry) => entry.name);
+  const frame = frames[backdropFrameKey(found.name, names, ascendancy)] ?? frames[backdropFrameKey(found.name, [], "")];
+  if (!frame) return;
+  const radius = classDiscRadius(discPoints(tree));
+  context.drawImage(image, frame.x, frame.y, frame.w, frame.h, -radius, -radius, radius * 2, radius * 2);
+}
+
+function drawRing(
+  context: CanvasRenderingContext2D,
+  tree: PassiveTreeData,
+  className: string,
+  image: HTMLImageElement,
+  frames: Record<string, SpriteFrame>,
+) {
+  const active = frames["startNode:MainCircleActive"];
+  const ring = frames["startNode:MainCircle"];
+  if (!active && !ring) return;
+  const size = classDiscRadius(discPoints(tree)) * 2 * RING_OVERSHOOT;
+  const found = tree.classes.find((entry) => samePassiveName(entry.name, className));
+  const witch = tree.classes.find((entry) => samePassiveName(entry.name, "Witch"));
+  const classStart = found ? tree.nodes.find((node) => node.id === found.start) : undefined;
+  const witchStart = witch ? tree.nodes.find((node) => node.id === witch.start) : undefined;
+  const rotation = classStart && witchStart ? ringRotation(classStart, witchStart) : 0;
+  const paint = (frame: SpriteFrame, angle: number) => {
+    context.save();
+    context.rotate(angle);
+    context.drawImage(image, frame.x, frame.y, frame.w, frame.h, -size / 2, -size / 2, size, size);
+    context.restore();
+  };
+  if (active) paint(active, rotation);
+  if (ring) paint(ring, 0);
 }
 
 function taken(ids: string[], shift: Shift): Set<string> {
@@ -105,6 +175,8 @@ export function PassiveTree({
   const frame = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const sheet = useRef<HTMLImageElement | null>(null);
+  const portrait = useRef<{ className: string; image: HTMLImageElement; frames: Record<string, SpriteFrame> } | null>(null);
+  const ring = useRef<{ image: HTMLImageElement; frames: Record<string, SpriteFrame> } | null>(null);
   const tree = useRef<PassiveTreeData | null>(null);
   const camera = useRef<Camera>(EMPTY);
   const drag = useRef<{ px: number; py: number; x: number; y: number } | null>(null);
@@ -150,6 +222,12 @@ export function PassiveTree({
     context.clearRect(0, 0, rect.width, rect.height);
     context.setTransform(ratio * scale, 0, 0, ratio * scale, ratio * x, ratio * y);
     context.lineCap = "round";
+    const art = portrait.current;
+    if (art && samePassiveName(art.className, props.current.className)) {
+      drawPortrait(context, data, props.current.className, props.current.ascendancy, art.image, art.frames);
+    }
+    const ornament = ring.current;
+    if (ornament) drawRing(context, data, props.current.className, ornament.image, ornament.frames);
     for (const edge of data.edges) {
       const from = positions.get(edge.a);
       const to = positions.get(edge.b);
@@ -158,8 +236,8 @@ export function PassiveTree({
       let cx = edge.cx;
       let cy = edge.cy;
       if (cx !== null && cy !== null && from.node.ascendancy && from.node.ascendancy === to.node.ascendancy) {
-        cx += shift.dx;
-        cy += shift.dy;
+        cx = cx * shift.scale + shift.dx;
+        cy = cy * shift.scale + shift.dy;
       }
       context.strokeStyle = active ? "rgba(214, 176, 92, 0.95)" : "rgba(92, 78, 58, 0.85)";
       context.lineWidth = (active ? 5 : 3) / scale;
@@ -179,7 +257,7 @@ export function PassiveTree({
       context.stroke();
     }
     for (const point of positions.values()) {
-      const size = nodeSize(point.node.kind);
+      const size = drawnSize(point.node, shift);
       const frameKey = spriteKey(point.node).find((key) => data.sprites[key]);
       const sprite = frameKey ? data.sprites[frameKey] : undefined;
       const active = ids.has(point.node.id);
@@ -233,6 +311,41 @@ export function PassiveTree({
       gone = true;
     };
   }, []);
+
+  useEffect(() => {
+    let gone = false;
+    void bridge().readGroupRing().then((art: ClassBackdrop | null) => {
+      if (gone || !art) return;
+      const image = new Image();
+      image.onload = () => {
+        if (gone) return;
+        ring.current = { image, frames: art.frames };
+        drawRef.current();
+      };
+      image.src = art.sheet;
+    }).catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let gone = false;
+    portrait.current = null;
+    void bridge().readClassBackdrop(className).then((art: ClassBackdrop | null) => {
+      if (gone || !art) return;
+      const image = new Image();
+      image.onload = () => {
+        if (gone) return;
+        portrait.current = { className: art.className, image, frames: art.frames };
+        drawRef.current();
+      };
+      image.src = art.sheet;
+    }).catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [className]);
 
   useEffect(() => {
     if (status) return;
@@ -297,12 +410,13 @@ export function PassiveTree({
       const point = place(node, shift);
       if (!point) continue;
       const distance = Math.hypot(point.x - worldX, point.y - worldY);
-      if (distance <= nodeSize(node.kind) / 2 + 8 && (!best || distance < best.distance)) best = { node, distance };
+      if (distance <= drawnSize(node, shift) / 2 + 8 && (!best || distance < best.distance)) best = { node, distance };
     }
     return best?.node ?? null;
   }
 
   const hovered = hover?.node;
+  const startNames = hovered?.kind === "start" && tree.current ? classesAtStart(tree.current.classes, hovered.id) : [];
   const label = hovered?.kind === "start"
     ? "Class start"
     : hovered?.kind === "keystone"
@@ -351,7 +465,7 @@ export function PassiveTree({
       {hovered && hover && (
         <aside className="hover-card" style={{ left: Math.min(hover.x + 16, window.innerWidth - 340), top: Math.min(hover.y + 16, window.innerHeight - 220), width: 320 }}>
           <p>{label}</p>
-          <h2>{hovered.kind === "start" && className ? className : hovered.name}</h2>
+          <h2>{startNames.length ? startNames.join(" · ") : hovered.name}</h2>
           {hovered.stats.length > 0 && <ul>{hovered.stats.map((line) => <li key={line}>{line}</li>)}</ul>}
         </aside>
       )}

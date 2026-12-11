@@ -5,6 +5,7 @@ import type { AppState, Hotkeys, ItemSnapshot, PriceQuote, Settings, StashTab, S
 import { displayName, ItemHover, ItemMark, ItemThumb, LineGroups } from "./itemCard";
 import { guideById, guideTitleFromUrl, parseGuideUrl } from "../core/guides";
 import type { SavedGuide } from "../core/types";
+import { EconomyPage } from "./EconomyPage";
 import { GuidePage } from "./GuidePage";
 import { InventoryPage } from "./InventoryPage";
 import { LivePage } from "./LivePage";
@@ -18,7 +19,7 @@ type ItemSelect = (id: string, event: PickEvent, order: string[]) => void;
 
 export function App() {
   const [state, setState] = useState<AppState | null>(null);
-  const [page, setPage] = useState<"vault" | "settings" | "live" | "inventory" | "guides">("vault");
+  const [page, setPage] = useState<"vault" | "settings" | "live" | "inventory" | "guides" | "economy">("vault");
   const [guideDraft, setGuideDraft] = useState("");
   const [addingGuide, setAddingGuide] = useState(false);
   const [guideError, setGuideError] = useState<string | null>(null);
@@ -175,6 +176,7 @@ export function App() {
         </button>
         <button className={page === "inventory" ? "on" : ""} onClick={() => setPage("inventory")}>Inventory</button>
         <button className={page === "guides" ? "on" : ""} onClick={() => setPage("guides")}>Guides</button>
+        <button className={page === "economy" ? "on" : ""} onClick={() => setPage("economy")}>Economy</button>
         <button className={page === "settings" ? "on" : ""} onClick={() => setPage("settings")}>Settings</button>
       </header>
       {state.tradeGate?.active && (
@@ -245,6 +247,8 @@ export function App() {
             </div>
           )}
         </div>
+      ) : page === "economy" ? (
+        <EconomyPage league={state.settings.league} />
       ) : page === "live" && !LIVE_WIP ? (
         <LivePage state={state} />
       ) : page === "live" ? (

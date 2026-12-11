@@ -376,7 +376,9 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
           state.inventory.watching = false;
           state.inventory.message = zone.state === "inventory"
             ? "Auto watch is idle in the hideout. It turns on inside a map."
-            : zone.message;
+            : zone.state === "closed"
+              ? zone.reason ?? null
+              : zone.message;
           emit();
           return;
         }
@@ -563,6 +565,10 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
         state.leagues = [...state.leagues, state.settings.league];
       }
       await options.saveSettings?.(state.settings);
+      if (patch.inventoryWatch === "off") {
+        state.inventory.watching = false;
+        if (state.inventory.message?.startsWith("Auto watch is idle")) state.inventory.message = null;
+      }
       if (state.settings.league !== previousLeague) await hydrate(state.settings.league);
       if (timer) {
         clearInterval(timer);

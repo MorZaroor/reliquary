@@ -1,6 +1,8 @@
+import type { EconomyRefreshStep, EconomySnapshot } from "./economy.js";
+import type { EconomyItemInfo } from "./economyItems.js";
 import type { GuideDocument } from "./guides.js";
 import type { SavedBuild } from "./buildFile.js";
-import type { PassiveTreeData } from "./passiveTree.js";
+import type { PassiveTreeData, ClassBackdrop } from "./passiveTree.js";
 import type { AppState, ItemSnapshot, LiveHit, LiveStatus, Settings, Strategy } from "./types.js";
 
 export interface ReliquaryBridge {
@@ -32,9 +34,16 @@ export interface ReliquaryBridge {
   completeTradeChallenge(): Promise<boolean>;
   readGuide(id: string): Promise<GuideDocument | null>;
   readPassiveTree(): Promise<PassiveTreeData>;
+  readClassBackdrop(className: string): Promise<ClassBackdrop | null>;
+  readGroupRing(): Promise<ClassBackdrop | null>;
+  readEconomy(league: string, category: string): Promise<EconomySnapshot | null>;
+  refreshEconomy(league: string, category: string): Promise<EconomySnapshot>;
+  refreshAllEconomy(league: string): Promise<number>;
+  readEconomyItems(): Promise<Record<string, EconomyItemInfo>>;
   fetchGuide(id: string, url: string): Promise<GuideDocument>;
   deleteGuide(id: string): Promise<void>;
   saveGuideBuild(id: string, variantId: string): Promise<SavedBuild>;
   onState(listener: (state: AppState) => void): () => void;
   onLive(listener: (event: { type: "hit"; hit: LiveHit } | { type: "status"; status: LiveStatus }) => void): () => void;
+  onEconomyRefresh(listener: (step: EconomyRefreshStep) => void): () => void;
 }

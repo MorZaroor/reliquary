@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ascendancyShift, cleanPassiveText, compilePassiveTree } from "./passiveTree.js";
+import { ascendancyPlacement, backdropFrameKey, classDiscRadius, classesAtStart, cleanPassiveText, compilePassiveTree, ringRotation, samePassiveName } from "./passiveTree.js";
 
 test("passive markup becomes readable text", () => {
   assert.equal(cleanPassiveText("15% increased [Projectile] Damage"), "15% increased Projectile Damage");
@@ -8,10 +8,47 @@ test("passive markup becomes readable text", () => {
   assert.equal(cleanPassiveText("[Bow|Bow] [Attack|Attacks] have [CullingStrike|Culling Strike]"), "Bow Attacks have Culling Strike");
 });
 
-test("an ascendancy cluster is moved onto its class", () => {
-  const shift = ascendancyShift({ x: 2, y: 1470 }, { ox: 0, oy: -1332 }, { x: -22000, y: -3000 });
-  assert.equal(Math.round(shift.dx), 22002);
-  assert.equal(Math.round(shift.dy), 3138);
+test("a guide ascendancy name matches the tree's spelling", () => {
+  assert.equal(samePassiveName("Master-at-Arms", "Master at Arms"), true);
+  assert.equal(samePassiveName("Duelist", "duelist"), true);
+  assert.equal(samePassiveName("Knight", "Titan"), false);
+});
+
+test("a shared class start keeps every class that uses it", () => {
+  const classes = [
+    { name: "Duelist", start: "a", ascendancies: [] },
+    { name: "Mercenary", start: "a", ascendancies: [] },
+    { name: "Witch", start: "b", ascendancies: [] },
+  ];
+  assert.deepEqual(classesAtStart(classes, "a"), ["Duelist", "Mercenary"]);
+  assert.deepEqual(classesAtStart(classes, "b"), ["Witch"]);
+});
+
+test("the ascendancy portrait is the frame after the class portrait", () => {
+  assert.equal(backdropFrameKey("Duelist", ["Master at Arms", "Knight"], "Master-at-Arms"), "classDuelist:Class1");
+  assert.equal(backdropFrameKey("Duelist", ["Master at Arms", "Knight"], ""), "classDuelist:Class0");
+  assert.equal(classDiscRadius([{ x: 3, y: 4 }]), 5);
+});
+
+test("an ascendancy grows from its class until it fills the disc", () => {
+  const placed = ascendancyPlacement(
+    { ox: 0, oy: -900 },
+    { x: 5000, y: 8000 },
+    [{ x: 5000, y: 8000 }, { x: 4300, y: 7400 }],
+    1000,
+  );
+  assert.ok(Math.abs(5000 * placed.scale + placed.dx) < 1e-6);
+  assert.ok(Math.abs(8000 * placed.scale + placed.dy - 900) < 1e-6);
+  const radius = Math.hypot(4300 * placed.scale + placed.dx, 7400 * placed.scale + placed.dy);
+  assert.ok(Math.abs(radius - 940) < 0.5, String(radius));
+  const alone = ascendancyPlacement({ ox: 0, oy: -100 }, { x: 4, y: 5 }, [{ x: 4, y: 5 }], 1000);
+  assert.equal(alone.scale, 1);
+  assert.equal(alone.dx, -4);
+  assert.equal(alone.dy, 95);
+});
+
+test("the ring glow turns from the Witch toward the selected class", () => {
+  assert.ok(Math.abs(ringRotation({ x: 0, y: 100 }, { x: 0, y: -100 }) - Math.PI) < 1e-9);
 });
 
 test("the export becomes nodes, curved links, and the class that owns an ascendancy", () => {
@@ -36,4 +73,24 @@ test("the export becomes nodes, curved links, and the class that owns an ascenda
   assert.equal(tree.classes[0]?.start, "1");
   assert.equal(tree.classes[0]?.ascendancies[0]?.start, "3");
   assert.equal(tree.sprites["notableActive:remorseless.png"]?.w, 34);
+});
+
+test("the current export arcs around a group and hides a choice link", () => {
+  const tree = compilePassiveTree({
+    groups: { "1": { x: 4, y: 4 }, "9": { x: 3, y: 7 } },
+    nodes: {
+      "1": { x: 0, y: 0, group: 1, orbit: 0, out: ["2"] },
+      "2": { x: 10, y: 0, group: 1, orbit: 2, connections: [{ to: "3", orbitX: 5, orbitY: 6 }], out: ["3"] },
+      "3": { x: 0, y: 10, group: 1, orbit: 4 },
+      "4": { x: 30, y: 30, hideConnection: true },
+      "5": { x: 0, y: 0, out: ["4"] },
+      "7": { x: 1, y: 0, group: 9, orbit: 2, out: ["8"] },
+      "8": { x: 0, y: 1, group: 9, orbit: 2 },
+    },
+  }, { frames: {} });
+  const edge = (a: string, b: string) => tree.edges.find((entry) => (entry.a === a && entry.b === b) || (entry.a === b && entry.b === a));
+  assert.deepEqual(edge("2", "3"), { a: "2", b: "3", cx: 5, cy: 6 });
+  assert.equal(edge("1", "2")?.cx, null);
+  assert.deepEqual(edge("7", "8"), { a: "7", b: "8", cx: 3, cy: 7 });
+  assert.equal(edge("5", "4"), undefined);
 });

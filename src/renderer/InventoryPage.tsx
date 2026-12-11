@@ -37,6 +37,10 @@ export function InventoryPage({ state }: { state: AppState }) {
     await api.updateSettings({ inventoryDropThreshold: Math.max(0, value) });
   }
 
+  function setWatch(on: boolean) {
+    void api.updateSettings({ inventoryWatch: on ? "auto_map" : "off" });
+  }
+
   function forceCheck() {
     scanBaseline.current = state.inventory.snapshot;
     setScanning(true);
@@ -69,6 +73,15 @@ export function InventoryPage({ state }: { state: AppState }) {
             </p>
           </header>
           <div className="inventory-bar">
+            <span className="watch-switch">
+              <span className="muted">Auto watch</span>
+              <button type="button" aria-pressed={!watching} className={watching ? "" : "on"} onClick={() => setWatch(false)}>
+                Off
+              </button>
+              <button type="button" aria-pressed={watching} className={watching ? "on" : ""} onClick={() => setWatch(true)}>
+                On
+              </button>
+            </span>
             <label>
               Drop below
               <input
@@ -122,7 +135,7 @@ export function InventoryPage({ state }: { state: AppState }) {
             />
           </div>
           {!watching && !items.length && (
-            <p className="muted">Inventory watch is off. Enable Auto while mapping in Settings, or use Force check.</p>
+            <p className="muted">Inventory watch is off. Turn Auto watch on, or use Force check.</p>
           )}
           {state.inventory.removedHistory.length > 0 && (
             <section className="inventory-history">

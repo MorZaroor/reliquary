@@ -159,6 +159,8 @@ button.wip, button.wip:disabled { opacity: 0.55; cursor: not-allowed; border-sty
 .inventory-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 1rem; align-items: start; }
 .inventory-main { display: flex; flex-direction: column; gap: 0.8rem; min-width: 0; }
 .inventory-bar { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+.watch-switch { display: inline-flex; align-items: center; gap: 0.35rem; }
+.watch-switch button { min-width: 3.2rem; }
 .inventory-stage { display: flex; gap: 0.9rem; align-items: stretch; min-width: 0; }
 .inventory-grid { display: grid; gap: 2px; background: #3a3128; border: 1px solid #4a3e30; width: max-content; padding: 2px; position: relative; flex: none; }
 .inventory-grid.scanning { outline: 2px solid #e6c48a; outline-offset: 2px; }
@@ -292,8 +294,53 @@ button.wip, button.wip:disabled { opacity: 0.55; cursor: not-allowed; border-sty
 .tree-group ul { list-style: none; margin: 0.3rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.3rem; }
 .tree-group li { display: flex; align-items: center; gap: 0.55rem; }
 .tree-group em { margin-left: auto; color: #a89880; font-style: normal; font-size: 0.82rem; }
+.economy-page { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: calc(100vh - 92px); }
+.economy-side { padding: 1rem 0.8rem; border-right: 1px solid #3b3126; background: #1a1612; }
+.economy-side nav { display: flex; flex-direction: column; gap: 0.25rem; margin-top: 0.8rem; }
+.economy-side button { text-align: left; background: transparent; border-color: transparent; }
+.economy-side button.on { border-color: #e6c48a; background: #2a241c; }
+.economy-main { padding: 1rem 1.2rem 1.4rem; display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; }
+.economy-head { display: flex; justify-content: space-between; gap: 1rem; align-items: center; }
+.economy-actions { display: flex; gap: 0.45rem; flex-shrink: 0; }
+.economy-actions button:disabled { opacity: 0.6; cursor: default; }
+.economy-head h2 { font-size: 1.6rem; }
+.economy-head p { margin: 0.15rem 0 0; }
+.economy-bar { display: flex; gap: 0.7rem; align-items: center; }
+.economy-bar input { flex: 1; min-width: 12rem; }
+.economy-error { margin: 0; color: #e7a098; }
+.economy-scroll { overflow: auto; max-height: calc(100vh - 220px); }
+.economy-table th { position: sticky; top: 0; background: #1d1914; z-index: 1; white-space: nowrap; }
+.economy-table th button { background: transparent; border: 0; padding: 0; color: #e6c48a; }
+.economy-table td.num, .economy-table th.num { text-align: right; }
+.economy-name { cursor: default; }
+.economy-name img, .economy-coin img { width: 32px; height: 32px; object-fit: contain; vertical-align: middle; }
+.economy-name img { margin-right: 0.55rem; }
+.economy-value { white-space: nowrap; }
+.economy-coin { display: inline-flex; align-items: center; gap: 0.28rem; margin-right: 0.85rem; }
+.economy-coin b { font-weight: 560; }
+.economy-coin i { font-style: normal; color: #b3a38e; font-size: 0.75rem; }
+.economy-coin img { width: 22px; height: 22px; margin: 0; }
+.economy-change { white-space: nowrap; }
+.economy-change svg { vertical-align: middle; margin-right: 0.35rem; }
+.economy-table .up, .economy-change.up { color: #c9d7b8; }
+.economy-table .down, .economy-change.down { color: #e7a098; }
+.economy-hover { max-height: min(440px, calc(100vh - 24px)); overflow: auto; }
+.economy-hover img { width: 72px; height: 72px; object-fit: contain; }
+.economy-hover h2.currency { color: #c8b88a; }
+.economy-hover h2.gem { color: #1ba29b; }
+.economy-stack { color: #8d8d8d; }
+.economy-stack b { color: #f3f0ea; font-weight: 500; }
+.economy-desc { color: #f3f0ea; }
+.economy-support, .economy-effects p, .economy-implicit { color: #8888ff; }
+.economy-flavour { color: #af6025; font-style: italic; white-space: pre-line; }
+.economy-effects h3 { margin: 0.55rem 0 0.1rem; font-size: 0.78rem; color: #b3a38e; font-weight: 560; }
+.economy-directions { color: #a89880; font-size: 0.85rem; }
+.economy-hover-trade { display: flex; align-items: center; gap: 0.45rem; margin: 0.55rem 0 0.2rem; padding-top: 0.45rem; border-top: 1px solid #4a3e30; }
+.economy-hover-trade .economy-coin { margin-right: 0; }
 @media (max-width: 1100px) {
-  .workspace, .settings, .inventory-layout { grid-template-columns: 1fr; }
+  .workspace, .settings, .inventory-layout, .economy-page { grid-template-columns: 1fr; }
+  .economy-side { border-right: 0; border-bottom: 1px solid #3b3126; }
+  .economy-side nav { flex-direction: row; flex-wrap: wrap; }
   .inventory-stage { flex-direction: column; }
   .inventory-list { max-height: 240px; }
   .guide-body { flex-direction: column; }

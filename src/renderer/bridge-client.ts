@@ -130,6 +130,24 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
     async readPassiveTree() {
       throw new Error("The passive tree loads in the Reliquary window.");
     },
+    async readClassBackdrop() {
+      return null;
+    },
+    async readGroupRing() {
+      return null;
+    },
+    async readEconomy() {
+      throw new Error("Economy prices load in the Reliquary window.");
+    },
+    async refreshEconomy() {
+      throw new Error("Economy prices load in the Reliquary window.");
+    },
+    async refreshAllEconomy() {
+      throw new Error("Economy prices load in the Reliquary window.");
+    },
+    async readEconomyItems() {
+      return {};
+    },
     async fetchGuide() {
       throw new Error("Saving a guide runs in the Reliquary window.");
     },
@@ -140,6 +158,9 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
       throw new Error("Saving a build into the game runs in the Reliquary window.");
     },
     onLive() {
+      return () => undefined;
+    },
+    onEconomyRefresh() {
       return () => undefined;
     },
     async listTradeLeagues(_refresh?: boolean) {

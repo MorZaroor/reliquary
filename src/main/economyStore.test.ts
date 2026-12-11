@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { ECONOMY_CATEGORIES } from "../core/economy.js";
+import { ECONOMY_REFRESH_BACKOFF_MS, ECONOMY_REFRESH_GAP_MS, readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
+
+test("refresh saves a category and the next open reads it back", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "reliquary-economy-"));
+  const fetchImpl = (async () => new Response(JSON.stringify({
+    core: { rates: { chaos: 8 } },
+    items: [{ id: "omen", name: "Omen of Fortune", image: "/gen/image/omen.png" }],
+    lines: [{ id: "omen", primaryValue: 0.25, volumePrimaryValue: 3, sparkline: { totalChange: 1 } }],
+  }))) as typeof fetch;
+  const saved = await refreshSavedEconomy(root, "Forbidden Rites", "Ritual", fetchImpl);
+  assert.equal(saved.items[0]?.name, "Omen of Fortune");
+  assert.equal(saved.items[0]?.chaos, 2);
+  const loaded = await readSavedEconomy(root, "Forbidden Rites", "Ritual");
+  assert.equal(loaded?.items[0]?.divine, 0.25);
+  const raw = await readFile(path.join(root, "economy", "forbidden-rites", "Ritual.json"), "utf8");
+  assert.equal(JSON.parse(raw).category, "Ritual");
+  assert.equal(await readSavedEconomy(root, "Standard", "Ritual"), null);
+});
+
+test("a full refresh asks for one category at a time and waits between them", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "reliquary-economy-"));
+  let active = 0;
+  let peak = 0;
+  const seen: string[] = [];
+  const gaps: number[] = [];
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    const type = new URL(String(input)).searchParams.get("type") ?? "";
+    seen.push(type);
+    const body = {
+      items: [{ id: type, name: type }],
+      lines: [{ id: type, primaryValue: 1 }],
+    };
+    const response = type === "Fragments" && seen.filter((id) => id === "Fragments").length === 1
+      ? new Response("slow down", { status: 429 })
+      : new Response(JSON.stringify(body));
+    active -= 1;
+    return response;
+  }) as typeof fetch;
+  const saved = await refreshAllSavedEconomy(root, "Forbidden Rites", {
+    fetchImpl,
+    pause: async (ms) => {
+      gaps.push(ms);
+    },
+  });
+  assert.equal(saved, ECONOMY_CATEGORIES.length);
+  assert.equal(peak, 1);
+  assert.deepEqual(seen, ["Currency", "Fragments", "Fragments", ...ECONOMY_CATEGORIES.slice(2).map((entry) => entry.id)]);
+  assert.equal(gaps.filter((ms) => ms === ECONOMY_REFRESH_GAP_MS).length, ECONOMY_CATEGORIES.length - 1);
+  assert.equal(gaps.filter((ms) => ms === ECONOMY_REFRESH_BACKOFF_MS).length, 1);
+  const fragments = await readSavedEconomy(root, "Forbidden Rites", "Fragments");
+  assert.equal(fragments?.items[0]?.name, "Fragments");
+  const currency = await readSavedEconomy(root, "Forbidden Rites", "Currency");
+  assert.equal(currency?.items[0]?.divine, 1);
+});

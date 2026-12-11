@@ -6,11 +6,12 @@ const EXTRACT = `(() => {
   const queries = window.__PRELOADED_STATE__ && window.__PRELOADED_STATE__.poe2State && window.__PRELOADED_STATE__.poe2State.apollo && window.__PRELOADED_STATE__.poe2State.apollo.graphqlV2 && window.__PRELOADED_STATE__.poe2State.apollo.graphqlV2.queries;
   if (!queries) return null;
   for (const entry of Object.values(queries)) {
-    const key = JSON.stringify(entry && entry.queryKey || "");
-    if (!key.includes("featured-document") && !key.includes("user-generated-document")) continue;
     const data = entry && entry.state && entry.state.data;
-    const doc = data && data[0] && data[0].game && data[0].game.documents && data[0].game.documents.userGeneratedDocumentBySlug && data[0].game.documents.userGeneratedDocumentBySlug.data;
-    if (doc) return doc;
+    const documents = data && data[0] && data[0].game && data[0].game.documents;
+    if (!documents) continue;
+    const bySlug = documents.userGeneratedDocumentBySlug && documents.userGeneratedDocumentBySlug.data;
+    const byName = documents.userGeneratedDocumentBySlugifiedName && documents.userGeneratedDocumentBySlugifiedName.data;
+    if (bySlug || byName) return bySlug || byName;
   }
   return null;
 })()`;
