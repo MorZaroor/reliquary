@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
 import { comparePriceDesc, formatQuote, snapshotWorth, summarizeWorth, tabLabel } from "../core/format";
 import type { AppState, Hotkeys, ItemSnapshot, PriceQuote, Settings, StashTab, Strategy, VaultView } from "../core/types";
-import { displayName, ItemHover, ItemMark, ItemThumb, LineGroups } from "./itemCard";
+import { displayName, ItemHover, ItemThumb, LineGroups, StashCell } from "./itemCard";
 import { guideById, guideTitleFromUrl, parseGuideUrl } from "../core/guides";
 import type { SavedGuide } from "../core/types";
 import { EconomyPage } from "./EconomyPage";
 import { GuidePage } from "./GuidePage";
 import { InventoryPage } from "./InventoryPage";
 import { LivePage } from "./LivePage";
+import { SpecialBoard, specialLayoutFor } from "./specialBoard";
+import { fitCell, useStageBox } from "./stageBox";
 
 const LIVE_WIP = true;
 
@@ -90,13 +92,14 @@ export function App() {
   const navTabs = tabs.filter((tab) => tab.kind !== "page");
   const activeTab = navTabs.find((tab) => tab.id === tabId) ?? navTabs[0] ?? null;
   const bossPages = activeTab?.name === "Boss/Tablets" ? tabs.filter((tab) => tab.kind === "page" && tab.path[0] === "Boss/Tablets") : [];
-  const items = filteredItems(state, activeTab?.id ?? null, query, rarity, priced, minPrice, bossPages.map((tab) => tab.id));
-  const whole = snapshotWorth(state.snapshot, state.prices, Date.now(), state.settings.staleAfterHours);
-  const tabItems = state.snapshot?.items.filter((item) => bossPages.length ? bossPages.some((tab) => tab.id === item.tabId) : !activeTab || item.tabId === activeTab.id) ?? [];
+  const shownItems = presentItems(state.snapshot?.items ?? [], tabs);
+  const items = filteredItems(shownItems, state, activeTab?.id ?? null, query, rarity, priced, minPrice, bossPages.map((tab) => tab.id));
+  const whole = snapshotWorth(state.snapshot ? { ...state.snapshot, items: shownItems } : null, state.prices, Date.now(), state.settings.staleAfterHours);
+  const tabItems = shownItems.filter((item) => bossPages.length ? bossPages.some((tab) => tab.id === item.tabId) : !activeTab || item.tabId === activeTab.id);
   const tabWorth = summarizeWorth(tabItems, state.prices, Date.now(), state.settings.staleAfterHours);
-  const selected = state.snapshot?.items.find((item) => item.instanceId === state.selectedIds.at(-1)) ?? null;
+  const selected = shownItems.find((item) => item.instanceId === state.selectedIds.at(-1)) ?? null;
   const unpricedHere = tabItems.filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
-  const unpricedAll = (state.snapshot?.items ?? []).filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
+  const unpricedAll = shownItems.filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
   const hoverQuote = hover ? state.prices[hover.item.priceKey] : undefined;
   const guides = state.settings.guides ?? [];
   const activeGuide = guideById(guides, state.settings.activeGuideId);
@@ -317,15 +320,19 @@ export function App() {
               </button>
               <p className="muted hint">Ctrl-click adds items. Shift-click selects the range. A red frame is an item with no price yet.</p>
             </div>
-            {activeTab && (activeTab.kind === "folder" || activeTab.scanned === false) ? (
-              <Unscanned tab={activeTab} scanning={state.scanning} />
-            ) : bossPages.length && state.settings.view === "grid" ? (
-              <BossBoard pages={bossPages} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
-            ) : state.settings.view === "grid" && activeTab ? (
-              <Grid tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
-            ) : (
-              <Table items={items} state={state} onSelect={pick} onHover={showHover} />
-            )}
+            <div className="board-stage">
+              {state.settings.view === "grid" && activeTab && specialLayoutFor(activeTab) ? (
+                <SpecialBoard tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+              ) : activeTab && (activeTab.kind === "folder" || activeTab.scanned === false) ? (
+                <Unscanned tab={activeTab} scanning={state.scanning} />
+              ) : bossPages.length && state.settings.view === "grid" ? (
+                <BossBoard pages={bossPages} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+              ) : state.settings.view === "grid" && activeTab ? (
+                <Grid tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+              ) : (
+                <Table items={items} state={state} onSelect={pick} onHover={showHover} />
+              )}
+            </div>
           </section>
           <aside className="detail">
             {selected ? <Detail item={selected} state={state} strategy={strategy} setStrategy={setStrategy} /> : <p className="muted">Select an item to read its lines and price it.</p>}
@@ -409,7 +416,7 @@ function BossBoard({
   const [pageId, setPageId] = useState(inSection[0]?.id ?? "");
   const page = inSection.find((tab) => tab.id === pageId) ?? inSection[0] ?? null;
   return (
-    <div className="special">
+    <div className="special board-fill">
       <div className="sections">
         {sections.map((entry) => (
           <button key={entry} className={entry === section ? "on" : ""} onClick={() => setSection(entry)}>
@@ -447,25 +454,30 @@ function Grid({
   onSelect: ItemSelect;
   onHover: (item: ItemSnapshot | null, x?: number, y?: number) => void;
 }) {
-  const size = 34;
+  const { ref, box } = useStageBox();
+  const cols = Math.max(1, tab.cols);
+  const rows = Math.max(1, tab.rows);
+  const visibleRows = rows > 16 ? 12 : rows;
+  const size = fitCell(box.width, box.height, cols, visibleRows);
   const placed = items.filter((item) => item.tabId === tab.id).sort((a, b) => a.y - b.y || a.x - b.x);
   const order = placed.map((item) => item.instanceId);
   useEffect(() => () => onHover(null), [onHover, tab.id]);
   return (
-    <div className="board" style={{ width: tab.cols * size, height: Math.min(tab.rows, 12) * size }} onMouseLeave={() => onHover(null)}>
-      {placed.map((item) => (
-        <button
-          key={item.instanceId}
-          className={`cell rarity-${item.rarity.toLowerCase()} ${prices[item.priceKey] ? "" : "unpriced"} ${selected.includes(item.instanceId) ? "selected" : ""}`}
-          style={{ left: item.x * size, top: item.y * size, width: item.w * size - 4, height: item.h * size - 4 }}
-          title={prices[item.priceKey] ? undefined : "Not price checked"}
-          onClick={(event) => onSelect(item.instanceId, event, order)}
-          onMouseEnter={(event) => onHover(item, event.clientX, event.clientY)}
-          onMouseMove={(event) => onHover(item, event.clientX, event.clientY)}
-        >
-          <ItemMark item={item} />
-        </button>
-      ))}
+    <div className="board-fit" ref={ref} onMouseLeave={() => onHover(null)}>
+      <div className="board" style={{ width: cols * size, height: rows * size, backgroundSize: `${size}px ${size}px` }}>
+        {placed.map((item) => (
+          <StashCell
+            key={item.instanceId}
+            item={item}
+            prices={prices}
+            selected={selected.includes(item.instanceId)}
+            compact={size < 48}
+            style={{ left: item.x * size, top: item.y * size, width: item.w * size - 4, height: item.h * size - 4 }}
+            onClick={(event) => onSelect(item.instanceId, event, order)}
+            onHover={(x, y) => onHover(item, x, y)}
+          />
+        ))}
+      </div>
     </div>
   );
 }
@@ -601,7 +613,7 @@ function Settings({ state }: { state: AppState }) {
       <label>Inventory watch
         <select value={settings.inventoryWatch} onChange={(event) => void api.updateSettings({ inventoryWatch: event.target.value as Settings["inventoryWatch"] })}>
           <option value="off">Off</option>
-          <option value="auto_map">Auto while mapping (when detected)</option>
+          <option value="auto_map">On</option>
         </select>
       </label>
       <label>Notifications
@@ -661,11 +673,43 @@ async function download(state: AppState, format: "json" | "csv") {
   URL.revokeObjectURL(url);
 }
 
-function filteredItems(state: AppState, tabId: string | null, query: string, rarity: string, priced: string, minPrice: string, pageIds: string[] = []): ItemSnapshot[] {
+function cellKey(item: ItemSnapshot): string {
+  const mods = [...item.implicits, ...item.lines].map((line) => `${line.text}:${line.values.join(",")}`).join("\n");
+  return [item.baseType, item.name, item.rarity, item.ilvl, item.x, item.y, mods].join("\0");
+}
+
+function looksLikeWaystone(item: ItemSnapshot): boolean {
+  return /waystone|map|tablet/i.test(`${item.itemClass} ${item.baseType} ${item.name}`);
+}
+
+function presentItems(items: ItemSnapshot[], tabs: StashTab[]): ItemSnapshot[] {
+  const byTab = new Map<string, ItemSnapshot[]>();
+  for (const item of items) {
+    const list = byTab.get(item.tabId) ?? [];
+    list.push(item);
+    byTab.set(item.tabId, list);
+  }
+  const hidden = new Set<string>();
+  for (const [tabId, tabItems] of byTab) {
+    const keys = tabItems.map(cellKey);
+    for (const [otherId, otherItems] of byTab) {
+      if (otherId === tabId || otherItems.length <= tabItems.length) continue;
+      const other = new Set(otherItems.map(cellKey));
+      if (keys.every((key) => other.has(key))) {
+        for (const item of tabItems) hidden.add(item.instanceId);
+        break;
+      }
+    }
+  }
+  const waystoneTabs = new Set(tabs.filter((tab) => tab.name.trim().toLowerCase() === "waystones").map((tab) => tab.id));
+  return items.filter((item) => !hidden.has(item.instanceId) && !(waystoneTabs.has(item.tabId) && !looksLikeWaystone(item)));
+}
+
+function filteredItems(items: ItemSnapshot[], state: AppState, tabId: string | null, query: string, rarity: string, priced: string, minPrice: string, pageIds: string[] = []): ItemSnapshot[] {
   const needle = query.trim().toLowerCase();
   const minimum = Number(minPrice);
   const pages = new Set(pageIds);
-  return (state.snapshot?.items ?? []).filter((item) => {
+  return items.filter((item) => {
     if (tabId && item.tabId !== tabId && !pages.has(item.tabId)) return false;
     if (rarity !== "any" && item.rarity.toLowerCase() !== rarity.toLowerCase()) return false;
     const quote = state.prices[item.priceKey];

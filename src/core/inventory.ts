@@ -1,12 +1,14 @@
 import { diffSnapshots } from "./diff.js";
+import { isTabletItem } from "./strategy.js";
 import type { ItemSnapshot, PriceQuote, StashSnapshot } from "./types.js";
 
 const CURRENCY_CLASSES = new Set(["currency", "stackablecurrency", "map", "mapfragment", "atlasregionupgradeitem"]);
 
 export function isInventoryCurrency(item: ItemSnapshot): boolean {
+  if (isTabletItem(item)) return false;
   if (item.rarity === "currency" || item.rarity === "Currency") return true;
   const klass = item.itemClass.toLowerCase();
-  return CURRENCY_CLASSES.has(klass) || /currency|fragment|waystone|tablet/i.test(klass);
+  return CURRENCY_CLASSES.has(klass) || /currency|fragment|waystone/i.test(klass);
 }
 
 export function shouldAutoPriceInventoryItem(item: ItemSnapshot): boolean {

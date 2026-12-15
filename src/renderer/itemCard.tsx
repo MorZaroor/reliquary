@@ -1,5 +1,7 @@
 import { useState } from "react";
-import type { ItemLine, ItemSnapshot, LineGroup } from "../core/types";
+import { formatAmount } from "../core/format";
+import { isInventoryCurrency, quoteForItem } from "../core/inventory";
+import type { ItemLine, ItemSnapshot, LineGroup, PriceQuote } from "../core/types";
 import { itemArt } from "./itemIcons";
 
 function irradiatedValue(item: ItemSnapshot): number | null {
@@ -104,6 +106,64 @@ export function ItemMark({ item }: { item: ItemSnapshot }) {
       <img src={src} alt="" draggable={false} onError={() => setFailed(true)} />
       {badge != null && <b>{badge}</b>}
     </span>
+  );
+}
+
+export function itemPriceFace(item: ItemSnapshot, prices: Record<string, PriceQuote>): { kind: "price"; amount: string; currency: string } | { kind: "tag"; text: string } | null {
+  const quote = quoteForItem(item, prices);
+  if (quote && quote.linesSkipped.length === 0) {
+    return { kind: "price", amount: formatAmount(quote.amount), currency: quote.currency };
+  }
+  if (isInventoryCurrency(item)) return null;
+  if (!item.identified) return { kind: "tag", text: "ID first" };
+  return { kind: "tag", text: "Unpriced" };
+}
+
+export function ItemPriceBadge({ item, prices }: { item: ItemSnapshot; prices: Record<string, PriceQuote> }) {
+  const face = itemPriceFace(item, prices);
+  if (!face) return null;
+  if (face.kind === "price") {
+    return (
+      <span className="inv-price">
+        <strong>{face.amount}</strong>
+        <small>{face.currency}</small>
+      </span>
+    );
+  }
+  return <span className="inv-tag">{face.text}</span>;
+}
+
+export function StashCell({
+  item,
+  prices,
+  selected,
+  compact,
+  style,
+  onClick,
+  onHover,
+}: {
+  item: ItemSnapshot;
+  prices: Record<string, PriceQuote>;
+  selected: boolean;
+  compact: boolean;
+  style: { left?: number; top?: number; width: number; height: number };
+  onClick: (event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void;
+  onHover: (x: number, y: number) => void;
+}) {
+  const face = itemPriceFace(item, prices);
+  return (
+    <button
+      type="button"
+      className={`cell rarity-${item.rarity.toLowerCase()} ${prices[item.priceKey] ? "" : "unpriced"} ${selected ? "selected" : ""} ${compact ? "compact" : ""} ${face ? "has-face" : ""}`}
+      style={style}
+      title={prices[item.priceKey] ? undefined : "Not price checked"}
+      onClick={onClick}
+      onMouseEnter={(event) => onHover(event.clientX, event.clientY)}
+      onMouseMove={(event) => onHover(event.clientX, event.clientY)}
+    >
+      <ItemMark item={item} />
+      <ItemPriceBadge item={item} prices={prices} />
+    </button>
   );
 }
 

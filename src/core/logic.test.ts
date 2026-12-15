@@ -23,6 +23,8 @@ test("strategy sends tablets and rares to trade and currency to ninja", () => {
   const unique = stash.items.find((item) => item.instanceId === "unique-1");
   assert.ok(tablet && orb && unique);
   assert.equal(resolveStrategy(tablet, "auto"), "trade_full");
+  const misread = { ...tablet, itemClass: "Currency", rarity: "Currency", icon: "currency" as const, name: "Generic Augment", baseType: "Generic Augment" };
+  assert.equal(resolveStrategy(misread, "auto"), "trade_full");
   assert.equal(resolveStrategy(orb, "auto"), "ninja");
   assert.equal(resolveStrategy(unique, "auto"), "trade_simple");
   const namedUnique = { ...unique, lines: [{ text: "Creates Consecrated Ground on use", values: [] }] };

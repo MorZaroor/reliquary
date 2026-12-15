@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -130,9 +131,11 @@ static unsigned long module_base(pid_t pid) {
     char line[1024];
     unsigned long base = 0;
     while (fgets(line, sizeof(line), file)) {
-        if (!strstr(line, "PathOfExile") && !strstr(line, "Path of Exile")) continue;
+        const char *exe = strstr(line, ".exe");
+        if (!exe || !strstr(line, "PathOfExile")) continue;
+        char after = exe[4];
+        if (after != '\0' && after != '\n' && after != '\r' && after != ' ') continue;
         if (!strstr(line, "r-xp") && !strstr(line, "r--p") && !strstr(line, "rwxp")) continue;
-        if (strstr(line, "Path of Exile") && !strstr(line, "PathOfExile") && !strstr(line, ".exe")) continue;
         base = strtoul(line, NULL, 16);
         if (base) break;
     }
@@ -142,11 +145,16 @@ static unsigned long module_base(pid_t pid) {
 
 #define HEAP_LO 0x10000000000UL
 #define HEAP_HI 0x800000000000UL
-#define IMAGE_SIZE 0x4cba000UL
+#define IMAGE_SIZE 0x53d9000UL
 #define PREFERRED_BASE 0x140000000UL
-#define ITEM_VIEW_RVA 0x33CAF50UL
+#define ITEM_VIEW_RVA 0x3457a60UL
+#define CONTAINER_VT_RVA 0x3b35270UL
+#define INV_UI_VT_RVA 0x3445638UL
+#define STASH_PANEL_VT_RVA 0x35fc268UL
+#define NESTED_PANEL_VT_RVA 0x35f50b8UL
+#define PANEL_PAGE_OFF 0x2E0UL
 #define PARENT_OFF 0xB8UL
-#define VIEW_CONTAINER_OFF 0x740UL
+#define VIEW_CONTAINER_OFF 0x168UL
 #define GRID_W_OFF 0x150UL
 #define GRID_H_OFF 0x154UL
 #define MAP_OFF 0x188UL
@@ -201,11 +209,14 @@ static int data_ptr(unsigned long value, unsigned long image) {
     return heap_ptr(value);
 }
 
-static int past_deadline(const struct timespec *start) {
+static int past_budget(const struct timespec *start, int seconds) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    long sec = now.tv_sec - start->tv_sec;
-    return sec > 12;
+    return now.tv_sec - start->tv_sec > seconds;
+}
+
+static int past_deadline(const struct timespec *start) {
+    return past_budget(start, 20);
 }
 
 static int ascii_eq(pid_t pid, unsigned long addr, unsigned long image, const char *want) {
@@ -357,8 +368,29 @@ static void pretty_segment(const char *in, char *out, size_t out_len) {
     if (w == 0) snprintf(out, out_len, "Item");
 }
 
+static int path_is_tablet(const char *path) {
+    if (!path) return 0;
+    if (strstr(path, "TowerAugment") || strstr(path, "Tablet")) return 1;
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf ? leaf + 1 : path;
+    static const char *keys[] = {
+        "GenericAugment",
+        "BreachAugment",
+        "DeliriumAugment",
+        "RitualAugment",
+        "ExpeditionAugment",
+        "IncursionAugment",
+        "AbyssAugment",
+        "MapBossAugment",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (strstr(leaf, keys[i])) return 1;
+    }
+    return 0;
+}
+
 static void class_from_path(const char *path, char *out, size_t out_len) {
-    if (strstr(path, "TowerAugment") || strstr(path, "Tablet")) {
+    if (path_is_tablet(path)) {
         snprintf(out, out_len, "Tablet");
         return;
     }
@@ -375,9 +407,9 @@ static void class_from_path(const char *path, char *out, size_t out_len) {
 }
 
 static const char *icon_for(const char *path, const char *rarity) {
+    if (path_is_tablet(path)) return "tablet";
     if (strstr(path, "/Currency/")) return "currency";
     if (strstr(path, "/Gems/")) return "gem";
-    if (strstr(path, "Tablet") || strstr(path, "TowerAugment")) return "tablet";
     if (strstr(path, "/Maps/")) return "map";
     if (strcmp(rarity, "Unique") == 0) return "unique";
     return "gear";
@@ -1482,7 +1514,7 @@ static int fill_item(pid_t pid, unsigned long image, unsigned long item_ptr, int
     }
     class_from_path(path, out->item_class, sizeof(out->item_class));
     snprintf(out->rarity, sizeof(out->rarity), "Normal");
-    if (strstr(path, "/Currency/")) snprintf(out->rarity, sizeof(out->rarity), "Currency");
+    if (!path_is_tablet(path) && strstr(path, "/Currency/")) snprintf(out->rarity, sizeof(out->rarity), "Currency");
     else if (strstr(path, "/Gems/")) snprintf(out->rarity, sizeof(out->rarity), "Gem");
     out->x = x;
     out->y = y;
@@ -1521,7 +1553,7 @@ static int fill_item(pid_t pid, unsigned long image, unsigned long item_ptr, int
 static int walk_inventory(pid_t pid, unsigned long image, unsigned long container, int tab, LiveItem *items, int *count, int max_items) {
     int width = (int)read_u32(pid, container + GRID_W_OFF);
     int height = (int)read_u32(pid, container + GRID_H_OFF);
-    if (width <= 0 || height <= 0 || width > 256 || height > 256) {
+    if (width <= 0 || height <= 0 || width > 512 || height > 256) {
         width = 24;
         height = 24;
     }
@@ -1732,6 +1764,7 @@ static int emit_snapshot(pid_t pid, LiveTab *tabs, int ntabs, LiveItem *items, i
     return 1;
 }
 
+__attribute__((unused))
 static int grid_of(pid_t pid, unsigned long container, int *w, int *h) {
     if (!heap_ptr(container)) return 0;
     *w = (int)read_u32(pid, container + GRID_W_OFF);
@@ -1743,14 +1776,22 @@ static int wide_grid(pid_t pid, unsigned long container, int *w, int *h) {
     if (!heap_ptr(container)) return 0;
     *w = (int)read_u32(pid, container + GRID_W_OFF);
     *h = (int)read_u32(pid, container + GRID_H_OFF);
-    return *w > 0 && *h > 0 && *w <= 256 && *h <= 256;
+    return *w > 0 && *h > 0 && *w <= 512 && *h <= 256;
 }
 
-#define SIDEBAR_STRIDE 0x90UL
+#define SIDEBAR_STRIDE 0xB0UL
+#define SIDEBAR_MARKER_OFF 0x40UL
+#define SIDEBAR_COLOR_OFF 0x90UL
+#define SIDEBAR_KIND_OFF 0x48UL
+#define SIDEBAR_INV_OFF 0xA0UL
 #define FOLDER_LINK_OFF 0xB80UL
 
+static int is_boss_folder(const char *name) {
+    return name && (strcmp(name, "Boss/Tablets") == 0 || strcmp(name, "Frags/Tablets") == 0);
+}
+
 static void tab_color(pid_t pid, unsigned long at, char *out, size_t out_len) {
-    uint32_t bgra = read_u32(pid, at + 0x20);
+    uint32_t bgra = read_u32(pid, at + SIDEBAR_COLOR_OFF);
     unsigned b = bgra & 0xffu;
     unsigned g = (bgra >> 8) & 0xffu;
     unsigned r = (bgra >> 16) & 0xffu;
@@ -1764,12 +1805,12 @@ static void tab_color(pid_t pid, unsigned long at, char *out, size_t out_len) {
 }
 
 static int sidebar_named(pid_t pid, unsigned long at, unsigned long marker, char *name, size_t name_len) {
-    if (!heap_ptr(at) || read_u64(pid, at + 0x28) != marker) return 0;
+    if (!heap_ptr(at) || read_u64(pid, at + SIDEBAR_MARKER_OFF) != marker) return 0;
     return read_wstring(pid, at, name, name_len);
 }
 
 static int fill_sidebar(pid_t pid, unsigned long anchor, LiveTab *tabs, int max_tabs) {
-    unsigned long marker = read_u64(pid, anchor + 0x28);
+    unsigned long marker = read_u64(pid, anchor + SIDEBAR_MARKER_OFF);
     if (marker < 0x10000) return 0;
     unsigned long begin = anchor;
     for (int i = 0; i < max_tabs; i++) {
@@ -1787,8 +1828,9 @@ static int fill_sidebar(pid_t pid, unsigned long anchor, LiveTab *tabs, int max_
         snprintf(tab->name, sizeof(tab->name), "%s", name);
         tab_color(pid, at, tab->color, sizeof(tab->color));
         tab->record = at;
-        tab->kind_ptr = read_u64(pid, at + 0x30);
-        tab->inv = read_u64(pid, at + 0x80);
+        tab->kind_ptr = read_u64(pid, at + SIDEBAR_KIND_OFF);
+        unsigned long inv = read_u64(pid, at - 0x10);
+        tab->inv = heap_ptr(inv) ? inv : 0;
         tab->link = heap_ptr(tab->inv) ? tab->inv + FOLDER_LINK_OFF : 0;
     }
     return count;
@@ -1798,7 +1840,7 @@ typedef struct {
     unsigned char bytes[80];
     size_t nbytes;
     unsigned len;
-    unsigned long addrs[8];
+    unsigned long addrs[32];
     int naddrs;
 } Locator;
 
@@ -1886,8 +1928,9 @@ static int on_locator_chunk(unsigned char *buf, unsigned long base, size_t len, 
     LocatorScan *scan = ctx;
     for (int n = 0; n < scan->nlocs; n++) {
         Locator *loc = &scan->locs[n];
-        if (loc->naddrs >= 8 || len < loc->nbytes) continue;
-        for (size_t i = 0; i + loc->nbytes <= len && loc->naddrs < 8; i += 2) {
+        if (loc->naddrs >= 32 || len < loc->nbytes) continue;
+        for (size_t i = 0; i + loc->nbytes <= len && loc->naddrs < 32; i += 2) {
+            if (buf[i] != loc->bytes[0] || buf[i + 1] != loc->bytes[1]) continue;
             if (memcmp(buf + i, loc->bytes, loc->nbytes) != 0) continue;
             unsigned long addr = base + i;
             int seen = 0;
@@ -1895,9 +1938,23 @@ static int on_locator_chunk(unsigned char *buf, unsigned long base, size_t len, 
                 if (loc->addrs[a] == addr) seen = 1;
             }
             if (!seen) loc->addrs[loc->naddrs++] = addr;
+            unsigned long marker = read_u64(scan->pid, addr + SIDEBAR_MARKER_OFF);
+            if (marker < scan->image || marker >= scan->image + IMAGE_SIZE) continue;
+            char neighbor[96];
+            int neighbors = 0;
+            if (sidebar_named(scan->pid, addr - SIDEBAR_STRIDE, marker, neighbor, sizeof(neighbor))) neighbors++;
+            if (sidebar_named(scan->pid, addr + SIDEBAR_STRIDE, marker, neighbor, sizeof(neighbor))) neighbors++;
+            if (!neighbors) continue;
+            LiveTab probe[MAX_TABS];
+            if (fill_sidebar(scan->pid, addr, probe, MAX_TABS) < 8) continue;
+            scan->anchor = addr;
+            return 1;
         }
     }
-    return 0;
+    for (int n = 0; n < scan->nlocs; n++) {
+        if (scan->locs[n].naddrs < 2) return 0;
+    }
+    return 1;
 }
 
 static int on_entry_chunk(unsigned char *buf, unsigned long base, size_t len, void *ctx) {
@@ -1920,7 +1977,7 @@ static int on_entry_chunk(unsigned char *buf, unsigned long base, size_t len, vo
         if (!known) continue;
         unsigned long header = base + i;
         if (read_u64(scan->pid, header + 0x10) != expect) continue;
-        unsigned long marker = read_u64(scan->pid, header + 0x28);
+        unsigned long marker = read_u64(scan->pid, header + SIDEBAR_MARKER_OFF);
         if (marker < scan->image || marker >= scan->image + IMAGE_SIZE) continue;
         char name[96];
         int neighbors = 0;
@@ -2024,21 +2081,170 @@ static unsigned long majority_kind(LiveTab *tabs, int count, const int *include)
     return best;
 }
 
+static int in_image(unsigned long image, unsigned long value);
+
+static int tab_reaches(pid_t pid, unsigned long image, unsigned long start, unsigned long target) {
+    if (!heap_ptr(start) || !heap_ptr(target)) return 0;
+    if (start == target) return 1;
+    unsigned long queue[128];
+    unsigned long seen[128];
+    int depth[128];
+    int qh = 0, qt = 0, nseen = 0;
+    queue[qt] = start;
+    depth[qt++] = 0;
+    while (qh < qt && nseen < 128) {
+        unsigned long cur = queue[qh];
+        int d = depth[qh++];
+        int already = 0;
+        for (int s = 0; s < nseen; s++) if (seen[s] == cur) already = 1;
+        if (already) continue;
+        seen[nseen++] = cur;
+        if (cur == target) return 1;
+        if (d >= 3) continue;
+        unsigned char raw[0x100];
+        if (!read_mem(pid, cur, raw, sizeof(raw))) continue;
+        for (unsigned off = 0; off < sizeof(raw); off += 8) {
+            unsigned long next = 0;
+            memcpy(&next, raw + off, 8);
+            if (!heap_ptr(next) || in_image(image, next) || qt >= 128) continue;
+            queue[qt] = next;
+            depth[qt++] = d + 1;
+        }
+    }
+    return 0;
+}
+
+static int in_image(unsigned long image, unsigned long value) {
+    return value >= image && value < image + IMAGE_SIZE;
+}
+
+static int tab_from_parents(pid_t pid, unsigned long image, unsigned long view, LiveTab *tabs, int count) {
+    static const unsigned offsets[] = {0xB8, 0xC0, 0xA8, 0xB0, 0xD0, 0x80, 0x90, 0x70, 0x68, 0x60, 0x48, 0x50, 0x58};
+    int hit = -1;
+    for (unsigned o = 0; o < sizeof(offsets) / sizeof(offsets[0]); o++) {
+        unsigned long node = view;
+        for (int depth = 0; depth < 12 && heap_ptr(node) && !in_image(image, node); depth++) {
+            for (int i = 0; i < count; i++) {
+                unsigned long widget = heap_ptr(tabs[i].record) ? read_u64(pid, tabs[i].record + 0x20) : 0;
+                if (node == tabs[i].record || node == tabs[i].inv || (widget && node == widget)) {
+                    if (hit >= 0 && hit != i) return -1;
+                    hit = i;
+                }
+            }
+            unsigned long next = read_u64(pid, node + offsets[o]);
+            if (!heap_ptr(next) || next == node || in_image(image, next)) break;
+            node = next;
+        }
+    }
+    return hit;
+}
+
+__attribute__((unused))
+static int tab_owns_page(pid_t pid, unsigned long image, LiveTab *tabs, int count, unsigned long container, unsigned long view) {
+    int hit = -1;
+    for (int t = 0; t < count; t++) {
+        unsigned long roots[3] = {tabs[t].record, tabs[t].inv, heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0};
+        unsigned spans[3] = {0xb0, 0x400, 0x200};
+        int owns = 0;
+        for (int r = 0; r < 3 && !owns; r++) {
+            if (!heap_ptr(roots[r])) continue;
+            for (unsigned off = 0; off <= spans[r] && !owns; off += 8) {
+                unsigned long v = read_u64(pid, roots[r] + off);
+                if (v == container || v == view) owns = 1;
+                if (!heap_ptr(v) || in_image(image, v)) continue;
+                for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                    unsigned long w = read_u64(pid, v + o2);
+                    if (w == container || w == view) owns = 1;
+                }
+            }
+        }
+        if (!owns) continue;
+        if (hit >= 0 && hit != t) return -1;
+        hit = t;
+    }
+    return hit;
+}
+
+static int tab_from_panel(pid_t pid, unsigned long image, unsigned long view, LiveTab *tabs, int count) {
+    unsigned long queue[256];
+    int depth[256];
+    unsigned long seen[256];
+    int qh = 0;
+    int qt = 0;
+    int nseen = 0;
+    int hits[MAX_TABS];
+    unsigned long widgets[MAX_TABS];
+    memset(hits, 0, sizeof(hits));
+    for (int i = 0; i < count; i++) widgets[i] = heap_ptr(tabs[i].record) ? read_u64(pid, tabs[i].record + 0x20) : 0;
+    queue[qt] = view;
+    depth[qt++] = 0;
+    while (qh < qt && nseen < 160) {
+        unsigned long cur = queue[qh];
+        int d = depth[qh++];
+        int already = 0;
+        for (int s = 0; s < nseen; s++) if (seen[s] == cur) already = 1;
+        if (already) continue;
+        seen[nseen++] = cur;
+        unsigned char raw[0x108];
+        if (!read_mem(pid, cur, raw, sizeof(raw))) continue;
+        for (int i = 0; i < count; i++) {
+            int match = (heap_ptr(tabs[i].record) && cur == tabs[i].record) || (heap_ptr(tabs[i].inv) && cur == tabs[i].inv) || (heap_ptr(widgets[i]) && cur == widgets[i]);
+            if (match) hits[i]++;
+        }
+        unsigned long name_len = 0;
+        unsigned long name_cap = 0;
+        memcpy(&name_len, raw + 0x10, 8);
+        memcpy(&name_cap, raw + 0x18, 8);
+        char name[96];
+        if (name_len > 0 && name_len <= 48 && name_cap < 64 && read_wstring(pid, cur, name, sizeof(name))) {
+            for (int i = 0; i < count; i++) {
+                if (strcmp(name, tabs[i].name) == 0) hits[i]++;
+            }
+        }
+        if (d >= 5) continue;
+        for (unsigned off = 0; off <= 0x100; off += 8) {
+            unsigned long next = 0;
+            memcpy(&next, raw + off, 8);
+            if (!heap_ptr(next) || in_image(image, next) || qt >= 160) continue;
+            queue[qt] = next;
+            depth[qt++] = d + 1;
+        }
+    }
+    int best = -1;
+    int best_n = 0;
+    int tied = 0;
+    for (int i = 0; i < count; i++) {
+        if (hits[i] > best_n) {
+            best = i;
+            best_n = hits[i];
+            tied = 0;
+        } else if (hits[i] == best_n && hits[i] > 0) {
+            tied = 1;
+        }
+    }
+    if (best_n <= 0 || tied) return -1;
+    return best;
+}
+
+static unsigned long view_object(pid_t pid, unsigned long view) {
+    if (view < 0x5d8) return view;
+    unsigned long base = view - 0x5d8;
+    unsigned long parent = read_u64(pid, base + 0xB8);
+    if (heap_ptr(parent) && parent != base) return base;
+    return view;
+}
+
 static int tab_from_view(pid_t pid, unsigned long view, LiveTab *tabs, int count) {
-    int parent_hit = -1;
-    unsigned long node = view;
+    unsigned long node = view_object(pid, view);
     for (int depth = 0; depth < 24 && heap_ptr(node); depth++) {
         for (int i = 0; i < count; i++) {
-            int match = (heap_ptr(tabs[i].inv) && node == tabs[i].inv) || (heap_ptr(tabs[i].record) && node == tabs[i].record);
-            if (!match) continue;
-            if (tabs[i].folder[0]) return i;
-            if (parent_hit < 0) parent_hit = i;
+            if (heap_ptr(tabs[i].inv) && node == tabs[i].inv) return i;
         }
         unsigned long next = read_u64(pid, node + 0xB8);
         if (!heap_ptr(next) || next == node) break;
         node = next;
     }
-    return parent_hit;
+    return -1;
 }
 
 static int page_for_container(pid_t pid, LiveTab *tabs, int count, int tab, unsigned long container, unsigned long view) {
@@ -2054,7 +2260,7 @@ static int page_for_container(pid_t pid, LiveTab *tabs, int count, int tab, unsi
             if (read_u64(pid, tabs[i].record + off) == container) return i;
         }
     }
-    unsigned long node = view;
+    unsigned long node = view_object(pid, view);
     for (int depth = 0; depth < 24 && heap_ptr(node); depth++) {
         for (int i = 0; i < count; i++) {
             if (!tabs[i].folder[0] || strcmp(tabs[i].folder, tabs[tab].name) != 0) continue;
@@ -2066,7 +2272,7 @@ static int page_for_container(pid_t pid, LiveTab *tabs, int count, int tab, unsi
     }
     if (nchildren == 1) return only;
     int hit = -1;
-    node = view;
+    node = view_object(pid, view);
     for (int depth = 0; depth < 24 && heap_ptr(node); depth++) {
         for (int i = 0; i < count; i++) {
             if (!tabs[i].folder[0] || strcmp(tabs[i].folder, tabs[tab].name) != 0 || !tabs[i].record) continue;
@@ -2096,16 +2302,35 @@ static int page_for_container(pid_t pid, LiveTab *tabs, int count, int tab, unsi
 }
 
 static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, int max_tabs) {
-    static const char *locators[] = {"Boss/Tablets", "Essences&Currency", "Belts&Jewels", "Trial&Trash", "Frodo shit"};
+    static const char *locators[] = {"Frags/Tablets", "Essences&Currency", "Trial&Trash", "WayStones", "frodostuff"};
     Locator locs[5];
     for (int i = 0; i < 5; i++) add_locator(&locs[i], locators[i]);
     LocatorScan located = {.pid = pid, .locs = locs, .nlocs = 5, .image = image, .anchor = 0};
-    scan_maps(pid, on_locator_chunk, &located);
+    {
+        FILE *cf = fopen("/home/deck/.config/reliquary/reliquary/stash-anchor", "r");
+        unsigned long cached = 0;
+        int cached_pid = 0;
+        if (cf && fscanf(cf, "%d %lx", &cached_pid, &cached) == 2 && cached_pid == (int)pid) {
+            LiveTab probe[MAX_TABS];
+            if (fill_sidebar(pid, cached, probe, MAX_TABS) >= 8) located.anchor = cached;
+        }
+        if (cf) fclose(cf);
+    }
+    if (!located.anchor) scan_maps(pid, on_locator_chunk, &located);
     int hits = 0;
     for (int i = 0; i < 5; i++) hits += locs[i].naddrs;
-    if (!hits) return 0;
-    scan_maps(pid, on_entry_chunk, &located);
+    if (!located.anchor) {
+        if (!hits) return 0;
+        scan_maps(pid, on_entry_chunk, &located);
+    }
     if (!located.anchor) return 0;
+    {
+        FILE *cf = fopen("/home/deck/.config/reliquary/reliquary/stash-anchor", "w");
+        if (cf) {
+            fprintf(cf, "%d %lx\n", (int)pid, located.anchor);
+            fclose(cf);
+        }
+    }
     LiveTab parents[MAX_TABS];
     int nparents = fill_sidebar(pid, located.anchor, parents, MAX_TABS);
     if (nparents < 8 || nparents > max_tabs) return 0;
@@ -2138,6 +2363,11 @@ static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, in
         const char *kind = "special";
         if (folder_kind && parents[i].kind_ptr == folder_kind) kind = "folder";
         else if (premium_kind && parents[i].kind_ptr == premium_kind) kind = "premium";
+        int kids = 0;
+        for (int c = 0; c < children_hunt.nchildren; c++) {
+            if (children_hunt.children[c].parent == i) kids++;
+        }
+        if (kids == 0 && strcmp(kind, "folder") == 0) kind = "premium";
         snprintf(parents[i].kind, sizeof(parents[i].kind), "%s", kind);
     }
 
@@ -2236,7 +2466,7 @@ static int page_rank(const char *section, const char *name) {
 static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int *ntabs, unsigned long *containers, unsigned long *views, int seen_count, LiveItem *items, int *nitems) {
     int boss = -1;
     for (int i = 0; i < *ntabs; i++) {
-        if (!tabs[i].folder[0] && strcmp(tabs[i].name, "Boss/Tablets") == 0) boss = i;
+        if (!tabs[i].folder[0] && is_boss_folder(tabs[i].name)) boss = i;
     }
     if (boss < 0) return;
     typedef struct {
@@ -2292,7 +2522,7 @@ static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int
         LiveTab *tab = &tabs[page];
         memset(tab, 0, sizeof(*tab));
         snprintf(tab->name, sizeof(tab->name), "%s", name);
-        snprintf(tab->folder, sizeof(tab->folder), "Boss/Tablets");
+        snprintf(tab->folder, sizeof(tab->folder), "%s", tabs[boss].name);
         snprintf(tab->group, sizeof(tab->group), "%s", cands[c].section);
         snprintf(tab->kind, sizeof(tab->kind), "page");
         snprintf(tab->color, sizeof(tab->color), "%s", tabs[boss].color);
@@ -2315,46 +2545,378 @@ static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int
     }
 }
 
-static int decode_stash(pid_t pid, unsigned long image) {
-    unsigned long vtable = image + ITEM_VIEW_RVA;
-    unsigned long first = read_u64(pid, vtable);
-    if (first < image || first >= image + IMAGE_SIZE) return 0;
-    unsigned char needle[8];
-    memcpy(needle, &vtable, 8);
-    LiveItem *items = calloc(MAX_ITEMS, sizeof(LiveItem));
-    LiveTab *tabs = calloc(MAX_TABS, sizeof(LiveTab));
-    if (!items || !tabs) {
-        free(items);
-        free(tabs);
-        return 0;
+static int socketable_item(const LiveItem *item) {
+    if (strstr(item->item_class, "Soul")) return 1;
+    if (strstr(item->base, "Rune") || strstr(item->name, "Rune")) return 1;
+    if (strstr(item->base, "Idol") || strstr(item->name, "Idol")) return 1;
+    return 0;
+}
+
+static int stash_grid_shape(uint32_t w, uint32_t h) {
+    if (w == 12 && h >= 8 && h <= 16) return 1;
+    if (w > 12 && w <= 512 && h >= 1 && h <= 16) return 1;
+    return 0;
+}
+
+static void collect_small_ids(pid_t pid, unsigned long addr, size_t n, unsigned long *out, int *count, int cap) {
+    unsigned char buf[0x400];
+    if (!heap_ptr(addr) || n > sizeof(buf)) return;
+    if (!read_mem(pid, addr, buf, n)) return;
+    for (size_t i = 0; i + 8 <= n && *count < cap; i += 8) {
+        unsigned long v = 0;
+        memcpy(&v, buf + i, 8);
+        if (v < 1 || v > 0x10000) continue;
+        int dup = 0;
+        for (int k = 0; k < *count; k++) if (out[k] == v) dup = 1;
+        if (!dup) out[(*count)++] = v;
     }
-    int index_count = collect_stash_index(pid, image, tabs, MAX_TABS);
-    unsigned long stc_begin = 0;
-    int visible = -1;
-    int tab_count = 0;
-    unsigned long open_container = 0;
-    unsigned long tablet_container = 0;
-    int folder_named = 0;
-    static const unsigned char boss_utf16[] = {
-        'B', 0, 'o', 0, 's', 0, 's', 0, '/', 0, 'T', 0, 'a', 0, 'b', 0, 'l', 0, 'e', 0, 't', 0, 's', 0, 0, 0
-    };
-    unsigned long seen_containers[128];
-    unsigned long seen_view_at[128];
-    int seen_views[128];
-    int seen_count = 0;
+}
+
+static void assign_by_inventory_key(pid_t pid, unsigned long image, LiveTab *tabs, int index_count, unsigned long *seen_containers, int seen_count, int *chosen) {
+    if (index_count <= 0 || seen_count <= 0) return;
+    int limit = seen_count < 120 ? seen_count : 120;
+    unsigned long id_ptr[256];
+    unsigned long id_key[256];
+    int id_n = 0;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(path, "r");
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char line[1024];
+    while (maps && id_n < 256 && fgets(line, sizeof(line), maps)) {
+        if (past_budget(&start, 6)) break;
+        if (strstr(line, "/") || strstr(line, "[")) continue;
+        unsigned long start_addr = 0, end_addr = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
+        if (strcmp(perms, "rw-p") != 0) continue;
+        if (start_addr < HEAP_LO || end_addr <= start_addr || end_addr > HEAP_HI) continue;
+        unsigned long size = end_addr - start_addr;
+        if (size < 0x10000 || size > 0x40000000UL) continue;
+        unsigned char *buf = malloc(1 << 20);
+        if (!buf) break;
+        for (unsigned long off = 0; off < size && id_n < 256; off += (1 << 20) - 16) {
+            if (past_budget(&start, 6)) break;
+            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+            if (!read_mem(pid, start_addr + off, buf, want)) continue;
+            for (size_t i = 8; i + 16 <= want && id_n < 256; i += 8) {
+                unsigned long prev = 0, val = 0, next = 0;
+                memcpy(&prev, buf + i - 8, 8);
+                memcpy(&val, buf + i, 8);
+                memcpy(&next, buf + i + 8, 8);
+                if (!heap_ptr(val) || next != val - 0x10 || prev < 1 || prev > 0x10000) continue;
+                int slot = -1;
+                for (int s = 0; s < limit; s++) if (seen_containers[s] == val) slot = s;
+                if (slot < 0) continue;
+                int dup = 0;
+                for (int k = 0; k < id_n; k++) if (id_ptr[k] == val && id_key[k] == prev) dup = 1;
+                if (dup) continue;
+                id_ptr[id_n] = val;
+                id_key[id_n] = prev;
+                id_n++;
+            }
+        }
+        free(buf);
+    }
+    if (maps) fclose(maps);
+    if (id_n <= 0) return;
+    unsigned long tab_keys[96][24];
+    int tab_kn[96];
+    memset(tab_kn, 0, sizeof(tab_kn));
+    int tabs_n = index_count < 96 ? index_count : 96;
+    for (int t = 0; t < tabs_n; t++) {
+        if (!heap_ptr(tabs[t].record) || tabs[t].folder[0]) continue;
+        collect_small_ids(pid, tabs[t].record, 0xC0, tab_keys[t], &tab_kn[t], 24);
+        unsigned long ui = read_u64(pid, tabs[t].record + SIDEBAR_INV_OFF);
+        unsigned long button = read_u64(pid, tabs[t].record + 0xA8);
+        collect_small_ids(pid, ui, 0x400, tab_keys[t], &tab_kn[t], 24);
+        collect_small_ids(pid, button, 0x200, tab_keys[t], &tab_kn[t], 24);
+        if (!heap_ptr(ui) || in_image(image, ui)) continue;
+        unsigned char head[0x100];
+        if (!read_mem(pid, ui, head, sizeof(head))) continue;
+        for (unsigned off = 0; off + 8 <= sizeof(head) && tab_kn[t] < 24; off += 8) {
+            unsigned long child = 0;
+            memcpy(&child, head + off, 8);
+            if (!heap_ptr(child) || in_image(image, child)) continue;
+            if (!in_image(image, read_u64(pid, child))) continue;
+            collect_small_ids(pid, child, 0x80, tab_keys[t], &tab_kn[t], 24);
+        }
+    }
+    for (int s = 0; s < limit; s++) {
+        int owner = -1;
+        int unique = 0;
+        for (int i = 0; i < id_n; i++) {
+            if (id_ptr[i] != seen_containers[s]) continue;
+            int hits = 0;
+            int tab = -1;
+            for (int t = 0; t < tabs_n; t++) {
+                for (int k = 0; k < tab_kn[t]; k++) {
+                    if (tab_keys[t][k] != id_key[i]) continue;
+                    hits++;
+                    tab = t;
+                    break;
+                }
+            }
+            if (hits == 1) {
+                if (!unique) { owner = tab; unique = 1; }
+                else if (owner != tab) unique = 2;
+            }
+        }
+        if (unique != 1 || owner < 0 || chosen[owner] >= 0) continue;
+        if (strcmp(tabs[owner].kind, "folder") == 0) continue;
+        int taken = 0;
+        for (int t = 0; t < index_count; t++) if (chosen[t] == s) taken = 1;
+        if (taken) continue;
+        uint32_t gw = read_u32(pid, seen_containers[s] + GRID_W_OFF);
+        uint32_t gh = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+        if (!stash_grid_shape(gw, gh)) continue;
+        chosen[owner] = s;
+    }
+}
+
+static void assign_loaded_pages(pid_t pid, unsigned long image, LiveTab *tabs, int index_count, unsigned long *seen_containers, int seen_count, int *chosen) {
+    if (index_count <= 0 || seen_count <= 0) return;
+    if (seen_count > 64) seen_count = 64;
+    unsigned char best_d[64];
+    unsigned char best_n[64];
+    int best_tab[64];
+    memset(best_d, 0xff, sizeof(best_d));
+    memset(best_n, 0, sizeof(best_n));
+    for (int s = 0; s < seen_count; s++) best_tab[s] = -1;
+    for (int t = 0; t < index_count; t++) {
+        if (!heap_ptr(tabs[t].record) || tabs[t].folder[0]) continue;
+        unsigned long root = tabs[t].inv;
+        if (!heap_ptr(root) || in_image(image, root)) continue;
+        if (read_u64(pid, root) != image + INV_UI_VT_RVA) continue;
+        unsigned long queue[512];
+        unsigned char qdepth[512];
+        unsigned long visited[1024];
+        memset(visited, 0, sizeof(visited));
+        int qn = 1;
+        queue[0] = root;
+        qdepth[0] = 0;
+        visited[0] = root;
+        for (int qi = 0; qi < qn; qi++) {
+            if (qdepth[qi] >= 4) continue;
+            unsigned char node[0x180];
+            if (!read_mem(pid, queue[qi], node, sizeof(node))) continue;
+            for (unsigned off = 0; off + 8 <= sizeof(node); off += 8) {
+                unsigned long child = 0;
+                memcpy(&child, node + off, 8);
+                if (!heap_ptr(child) || in_image(image, child)) continue;
+                int slot = -1;
+                for (int s = 0; s < seen_count; s++) if (seen_containers[s] == child) slot = s;
+                if (slot >= 0) {
+                    uint32_t gw = read_u32(pid, child + GRID_W_OFF);
+                    uint32_t gh = read_u32(pid, child + GRID_H_OFF);
+                    if (stash_grid_shape(gw, gh)) {
+                        unsigned char depth = (unsigned char)(qdepth[qi] + 1);
+                        if (depth < best_d[slot]) {
+                            best_d[slot] = depth;
+                            best_n[slot] = 1;
+                            best_tab[slot] = t;
+                        } else if (depth == best_d[slot] && best_tab[slot] != t) {
+                            best_n[slot]++;
+                        }
+                    }
+                    continue;
+                }
+                if (!in_image(image, read_u64(pid, child))) continue;
+                unsigned hash = (unsigned)((child >> 4) & 1023);
+                int guard = 0;
+                while (visited[hash] && visited[hash] != child && guard++ < 1024) hash = (hash + 1) & 1023;
+                if (visited[hash] == child || qn >= 512) continue;
+                visited[hash] = child;
+                queue[qn] = child;
+                qdepth[qn] = (unsigned char)(qdepth[qi] + 1);
+                qn++;
+            }
+        }
+    }
+    for (int s = 0; s < seen_count; s++) {
+        if (best_n[s] != 1 || best_tab[s] < 0) continue;
+        int tab = best_tab[s];
+        if (strcmp(tabs[tab].kind, "folder") == 0 || chosen[tab] >= 0) continue;
+        int taken = 0;
+        for (int i = 0; i < index_count; i++) if (chosen[i] == s) taken = 1;
+        if (taken) continue;
+        chosen[tab] = s;
+    }
+}
+
+static int live_object(pid_t pid, unsigned long image, unsigned long addr) {
+    if (!heap_ptr(addr) || in_image(image, addr)) return 0;
+    unsigned long vt = read_u64(pid, addr);
+    return in_image(image, vt) && in_image(image, read_u64(pid, vt));
+}
+
+static unsigned long stash_panel_anchor(pid_t pid, unsigned long image, unsigned long content) {
+    if (!live_object(pid, image, content)) return 0;
+    unsigned long inner = read_u64(pid, content + 0x28);
+    if (!heap_ptr(inner) || in_image(image, inner)) return 0;
+    return inner + PANEL_PAGE_OFF;
+}
+
+static void assign_by_tab_panel(pid_t pid, unsigned long image, LiveTab *tabs, int index_count, unsigned long *seen_containers, int seen_count, int *chosen) {
+    if (index_count <= 0 || seen_count <= 0) return;
+    int limit = seen_count < 120 ? seen_count : 120;
+    int tabs_n = index_count < 96 ? index_count : 96;
+    unsigned long anchor[96];
+    unsigned long content_vt[96];
+    memset(anchor, 0, sizeof(anchor));
+    memset(content_vt, 0, sizeof(content_vt));
+    for (int t = 0; t < tabs_n; t++) {
+        if (!heap_ptr(tabs[t].inv) || tabs[t].folder[0] || strcmp(tabs[t].kind, "folder") == 0) continue;
+        unsigned long content = read_u64(pid, tabs[t].inv + 0x28);
+        unsigned long found = stash_panel_anchor(pid, image, content);
+        if (!found) continue;
+        anchor[t] = found;
+        content_vt[t] = read_u64(pid, content);
+    }
+    unsigned long panel_vt = 0;
+    int panel_votes = 0;
+    for (int t = 0; t < tabs_n; t++) {
+        if (!content_vt[t]) continue;
+        int earlier = 0;
+        for (int u = 0; u < t; u++) if (content_vt[u] == content_vt[t]) earlier = 1;
+        if (earlier) continue;
+        int votes = 0;
+        for (int u = 0; u < tabs_n; u++) {
+            if (content_vt[u] != content_vt[t] || !anchor[u]) continue;
+            int owners = 0;
+            for (int v = 0; v < tabs_n; v++) if (anchor[v] == anchor[u]) owners++;
+            if (owners != 1) continue;
+            int pages = 0;
+            for (int s = 0; s < limit; s++) {
+                if (read_u64(pid, seen_containers[s] + PARENT_OFF) != anchor[u]) continue;
+                uint32_t gw = read_u32(pid, seen_containers[s] + GRID_W_OFF);
+                uint32_t gh = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+                if (gw == 12 && gh >= 11 && gh <= 12) pages++;
+            }
+            if (pages == 1) votes++;
+        }
+        if (votes > panel_votes) {
+            panel_votes = votes;
+            panel_vt = content_vt[t];
+        }
+    }
+    if (panel_votes < 2) {
+        memset(anchor, 0, sizeof(anchor));
+    } else {
+        for (int t = 0; t < tabs_n; t++) if (content_vt[t] != panel_vt) anchor[t] = 0;
+    }
+    for (int s = 0; s < limit; s++) {
+        uint32_t gw = read_u32(pid, seen_containers[s] + GRID_W_OFF);
+        uint32_t gh = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+        if (!stash_grid_shape(gw, gh)) continue;
+        unsigned long parent = read_u64(pid, seen_containers[s] + PARENT_OFF);
+        if (!heap_ptr(parent)) continue;
+        int owner = -1;
+        int hits = 0;
+        for (int t = 0; t < tabs_n; t++) {
+            if (!anchor[t] || anchor[t] != parent) continue;
+            hits++;
+            owner = t;
+        }
+        if (hits != 1 || owner < 0 || strcmp(tabs[owner].kind, "folder") == 0) continue;
+        for (int t = 0; t < tabs_n; t++) {
+            if (t != owner && chosen[t] == s) chosen[t] = -1;
+        }
+        chosen[owner] = s;
+    }
+}
+
+static int listed_page_family(pid_t pid, unsigned long image, unsigned long container) {
+    LiveItem *sample = calloc(16, sizeof(LiveItem));
+    if (!sample) return 0;
+    int n = 0;
+    walk_inventory(pid, image, container, 0, sample, &n, 16);
+    int runes = 0;
+    int currency = 0;
+    for (int i = 0; i < n; i++) {
+        if (socketable_item(&sample[i])) runes++;
+        else if (strcmp(sample[i].item_class, "Currency") == 0) currency++;
+    }
+    free(sample);
+    if (n > 0 && runes * 2 >= n) return 1;
+    if (n > 0 && currency * 2 >= n) return 2;
+    return 0;
+}
+
+static int tab_named(LiveTab *tabs, int count, const char *name) {
+    for (int i = 0; i < count; i++) if (strcmp(tabs[i].name, name) == 0) return i;
+    return -1;
+}
+
+static int exe_stamp(pid_t pid, unsigned long *size, unsigned long *mtime) {
+    char maps_path[64];
+    snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(maps_path, "r");
+    if (!maps) return 0;
+    char line[1024];
+    char exe[512];
+    exe[0] = '\0';
+    while (fgets(line, sizeof(line), maps)) {
+        if (!strstr(line, "PathOfExile") || !strstr(line, ".exe")) continue;
+        char *slash = strchr(line, '/');
+        if (!slash) continue;
+        size_t n = strcspn(slash, "\n");
+        if (n >= sizeof(exe)) n = sizeof(exe) - 1;
+        memcpy(exe, slash, n);
+        exe[n] = '\0';
+        break;
+    }
+    fclose(maps);
+    struct stat st;
+    if (!exe[0] || stat(exe, &st) != 0) return 0;
+    *size = (unsigned long)st.st_size;
+    *mtime = (unsigned long)st.st_mtime;
+    return 1;
+}
+
+static unsigned long cached_container_rva(pid_t pid, unsigned long image) {
+    unsigned long size = 0;
+    unsigned long mtime = 0;
+    if (!exe_stamp(pid, &size, &mtime)) return 0;
+    FILE *cache = fopen("/home/deck/.config/reliquary/reliquary/stash-layout", "r");
+    if (!cache) return 0;
+    unsigned long cached_size = 0;
+    unsigned long cached_mtime = 0;
+    unsigned long rva = 0;
+    int ok = fscanf(cache, "%lx %lx %lx", &cached_size, &cached_mtime, &rva) == 3;
+    fclose(cache);
+    if (!ok || cached_size != size || cached_mtime != mtime || !rva) return 0;
+    if (!in_image(image, read_u64(pid, image + rva))) return 0;
+    return rva;
+}
+
+static void remember_container_rva(pid_t pid, unsigned long rva) {
+    unsigned long size = 0;
+    unsigned long mtime = 0;
+    if (!rva || !exe_stamp(pid, &size, &mtime)) return;
+    FILE *cache = fopen("/home/deck/.config/reliquary/reliquary/stash-layout", "w");
+    if (!cache) return;
+    fprintf(cache, "%lx %lx %lx\n", size, mtime, rva);
+    fclose(cache);
+}
+
+static unsigned long learn_container_rva(pid_t pid, unsigned long image) {
+    unsigned long cached = cached_container_rva(pid, image);
+    if (cached) return cached;
+    typedef struct { unsigned long rva; int boxes; } Vote;
+    Vote votes[32];
+    int nvotes = 0;
+    memset(votes, 0, sizeof(votes));
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
     FILE *maps = fopen(path, "r");
-    if (!maps) {
-        free(items);
-        free(tabs);
-        return 0;
-    }
+    if (!maps) return 0;
     char line[1024];
-    while (!stc_begin && fgets(line, sizeof(line), maps)) {
-        if (past_deadline(&start)) break;
+    while (fgets(line, sizeof(line), maps)) {
+        if (past_budget(&start, 12)) break;
         if (strstr(line, "/") || strstr(line, "[")) continue;
         unsigned long start_addr = 0;
         unsigned long end_addr = 0;
@@ -2366,45 +2928,4456 @@ static int decode_stash(pid_t pid, unsigned long image) {
         if (size < 0x10000 || size > 0x40000000UL) continue;
         unsigned char *buf = malloc(1 << 20);
         if (!buf) break;
-        for (unsigned long off = 0; off < size && !stc_begin; off += (1 << 20) - 8) {
-            if (past_deadline(&start)) break;
+        for (unsigned long off = 0; off < size; off += (1 << 20) - 0x1a0) {
+            if (past_budget(&start, 12)) break;
             size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
             if (!read_mem(pid, start_addr + off, buf, want)) continue;
-            if (!folder_named) {
-                for (size_t j = 0; j + sizeof(boss_utf16) <= want; j += 2) {
-                    if (memcmp(buf + j, boss_utf16, sizeof(boss_utf16)) != 0) continue;
-                    folder_named = 1;
-                    break;
-                }
-            }
-            for (size_t i = 0; i + 8 <= want; i += 8) {
-                if (memcmp(buf + i, needle, 8) != 0) continue;
-                unsigned long view = start_addr + off + i;
-                unsigned long container = read_u64(pid, view + VIEW_CONTAINER_OFF);
-                if (!heap_ptr(container)) continue;
+            if (want < 0x1a0) continue;
+            for (size_t i = 0; i + 0x1a0 <= want; i += 8) {
+                unsigned long vt = 0;
+                memcpy(&vt, buf + i, 8);
+                if (!in_image(image, vt)) continue;
+                uint32_t gw = 0;
+                uint32_t gh = 0;
+                uint32_t gn = 0;
+                unsigned long map = 0;
+                memcpy(&gw, buf + i + GRID_W_OFF, 4);
+                memcpy(&gh, buf + i + GRID_H_OFF, 4);
+                memcpy(&gn, buf + i + 0x190, 4);
+                memcpy(&map, buf + i + MAP_OFF, 8);
+                int box = gw == 12 && gh >= 11 && gh <= 12;
+                int wide = gw > 12 && gw <= 512 && gh >= 1 && gh <= 16;
+                if ((!box && !wide) || gn > 2000 || !heap_ptr(map)) continue;
+                if (!in_image(image, read_u64(pid, vt))) continue;
+                unsigned long rva = vt - image;
                 int slot = -1;
-                for (int s = 0; s < seen_count; s++) {
-                    if (seen_containers[s] == container) slot = s;
+                for (int v = 0; v < nvotes; v++) if (votes[v].rva == rva) slot = v;
+                if (slot < 0 && nvotes < 32) {
+                    slot = nvotes++;
+                    votes[slot].rva = rva;
                 }
-                if (slot < 0) {
-                    if (seen_count >= 128) continue;
-                    slot = seen_count++;
-                    seen_containers[slot] = container;
-                    seen_view_at[slot] = view;
-                    seen_views[slot] = 0;
-                }
-                seen_views[slot]++;
+                if (slot >= 0 && box) votes[slot].boxes++;
             }
         }
         free(buf);
     }
     fclose(maps);
-    for (int s = 0; s < seen_count && !stc_begin; s++) {
-        int width = 0;
-        int height = 0;
-        int known_grid = grid_of(pid, seen_containers[s], &width, &height);
-        if (known_grid && width == 12 && height == 8 && seen_views[s] >= 8) tablet_container = seen_containers[s];
+    int best = -1;
+    for (int v = 0; v < nvotes; v++) {
+        if (votes[v].boxes < 1) continue;
+        if (best < 0 || votes[v].boxes > votes[best].boxes) best = v;
     }
+    if (best < 0) return 0;
+    remember_container_rva(pid, votes[best].rva);
+    return votes[best].rva;
+}
+
+static int decode_stash(pid_t pid, unsigned long image) {
+    unsigned long vtable = image + ITEM_VIEW_RVA;
+    unsigned long box_rva = CONTAINER_VT_RVA;
+    unsigned long first = read_u64(pid, vtable);
+    unsigned long box_first = read_u64(pid, image + box_rva);
+    int view_ok = first >= image && first < image + IMAGE_SIZE;
+    int box_ok = box_first >= image && box_first < image + IMAGE_SIZE;
+    if (!box_ok) {
+        unsigned long learned = learn_container_rva(pid, image);
+        if (learned && in_image(image, read_u64(pid, image + learned))) {
+            box_rva = learned;
+            box_ok = 1;
+        }
+    }
+    if (!view_ok && !box_ok) return 0;
+    unsigned long box_vt = image + box_rva;
+    unsigned char needle[8];
+    unsigned char box_needle[8];
+    memcpy(needle, &vtable, 8);
+    memcpy(box_needle, &box_vt, 8);
+    LiveItem *items = calloc(MAX_ITEMS, sizeof(LiveItem));
+    LiveTab *tabs = calloc(MAX_TABS, sizeof(LiveTab));
+    if (!items || !tabs) {
+        free(items);
+        free(tabs);
+        return 0;
+    }
+    int index_count = collect_stash_index(pid, image, tabs, MAX_TABS);
+    unsigned long seen_containers[128];
+    unsigned long seen_view_at[128];
+    unsigned long extra_view_at[128][4];
+    int extra_view_n[128];
+    int seen_views[128];
+    int seen_count = 0;
+    unsigned long extra_views[8];
+    int extra_n = 0;
+    int examined = 0;
+    int wide12 = 0;
+    uint32_t wide_h[8];
+    int wide_n = 0;
+    int wide_map = 0;
+    unsigned long *seen_hash = calloc(8192, sizeof(unsigned long));
+    if (!seen_hash) {
+        free(items);
+        free(tabs);
+        return 0;
+    }
+    uint32_t size_w[16];
+    uint32_t size_h[16];
+    int size_n[16];
+    int size_used = 0;
+    memset(size_w, 0, sizeof(size_w));
+    memset(size_h, 0, sizeof(size_h));
+    memset(size_n, 0, sizeof(size_n));
+    unsigned long cand[24];
+    unsigned long cand_view[24];
+    int cand_n = 0;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(path, "r");
+    if (!maps) {
+        free(items);
+        free(tabs);
+        return 0;
+    }
+    char line[1024];
+    while (fgets(line, sizeof(line), maps)) {
+        if (past_budget(&start, 6)) break;
+        if (strstr(line, "/") || strstr(line, "[")) continue;
+        unsigned long start_addr = 0;
+        unsigned long end_addr = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
+        if (strcmp(perms, "rw-p") != 0) continue;
+        if (start_addr < HEAP_LO || end_addr <= start_addr || end_addr > HEAP_HI) continue;
+        unsigned long size = end_addr - start_addr;
+        if (size < 0x10000 || size > 0x40000000UL) continue;
+        unsigned char *buf = malloc(1 << 20);
+        if (!buf) break;
+        for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+            if (past_budget(&start, 6)) break;
+            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+            if (!read_mem(pid, start_addr + off, buf, want)) continue;
+            for (size_t i = 0; i + 8 <= want; i += 8) {
+                int is_view = view_ok && memcmp(buf + i, needle, 8) == 0;
+                int is_box = box_ok && memcmp(buf + i, box_needle, 8) == 0;
+                if (!is_view && !is_box) continue;
+                unsigned long view = 0;
+                unsigned long container = 0;
+                if (is_view) {
+                    view = start_addr + off + i;
+                    container = read_u64(pid, view + VIEW_CONTAINER_OFF);
+                } else {
+                    container = start_addr + off + i;
+                }
+                if (!heap_ptr(container) || in_image(image, container)) continue;
+                unsigned hash = (unsigned)((container >> 4) & 8191);
+                int probes = 0;
+                while (seen_hash[hash] && seen_hash[hash] != container && probes < 8192) {
+                    hash = (hash + 1) & 8191;
+                    probes++;
+                }
+                if (probes >= 8192) continue;
+                if (seen_hash[hash] == container) {
+                    for (int s = 0; s < seen_count; s++) {
+                        if (seen_containers[s] != container) continue;
+                        seen_views[s]++;
+                        if (extra_view_n[s] < 4) extra_view_at[s][extra_view_n[s]++] = view;
+                    }
+                    continue;
+                }
+                seen_hash[hash] = container;
+                examined++;
+                uint32_t grid_w = read_u32(pid, container + GRID_W_OFF);
+                uint32_t grid_h = read_u32(pid, container + GRID_H_OFF);
+                if (grid_w > 0 && grid_w <= 32 && grid_h > 0 && grid_h <= 32) {
+                    int bucket = -1;
+                    for (int b = 0; b < size_used; b++) if (size_w[b] == grid_w && size_h[b] == grid_h) bucket = b;
+                    if (bucket < 0 && size_used < 16) {
+                        bucket = size_used++;
+                        size_w[bucket] = grid_w;
+                        size_h[bucket] = grid_h;
+                    }
+                    if (bucket >= 0) size_n[bucket]++;
+                }
+                if (cand_n < 24 && grid_w >= 8 && grid_w <= 24 && grid_h >= 8 && grid_h <= 24) {
+                    cand[cand_n] = container;
+                    cand_view[cand_n] = view;
+                    cand_n++;
+                }
+                if (grid_w == 12) {
+                    wide12++;
+                    if (heap_ptr(read_u64(pid, container + MAP_OFF))) wide_map++;
+                    if (wide_n < 8) wide_h[wide_n++] = grid_h;
+                }
+                uint32_t grid_n = read_u32(pid, container + 0x190);
+                int standard_page = grid_w == 12 && grid_h >= 5 && grid_h <= 16;
+                int listed_page = grid_w > 12 && grid_w <= 512 && grid_h >= 1 && grid_h <= 16 && grid_n >= 1 && grid_n <= 400;
+                int stash_page = standard_page || listed_page;
+                if (!stash_page || !heap_ptr(read_u64(pid, container + MAP_OFF))) continue;
+                if (grid_w == 12 && grid_h == 8 && grid_n == 0) continue;
+                if (seen_count >= 120) continue;
+                int slot = seen_count++;
+                seen_containers[slot] = container;
+                seen_view_at[slot] = view;
+                extra_view_n[slot] = 0;
+                seen_views[slot] = 1;
+            }
+        }
+        free(buf);
+    }
+    fclose(maps);
+    if (0 && index_count >= 8) {
+        int copies[MAX_TABS];
+        memset(copies, 0, sizeof(copies));
+        FILE *nf = fopen(path, "r");
+        unsigned char *nb = malloc(1 << 20);
+        char nl[1024];
+        while (nf && nb && fgets(nl, sizeof(nl), nf)) {
+            if (strstr(nl, "/") || strstr(nl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(nl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+                size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, nb, want)) continue;
+                for (int t = 0; t < index_count; t++) {
+                    size_t len = strlen(tabs[t].name);
+                    if (len < 3 || len > 24) continue;
+                    unsigned char pat[48];
+                    for (size_t c = 0; c < len; c++) {
+                        pat[c * 2] = (unsigned char)tabs[t].name[c];
+                        pat[c * 2 + 1] = 0;
+                    }
+                    unsigned char *p = nb;
+                    while ((p = memmem(p, nb + want - p, pat, len * 2)) != NULL) {
+                        size_t i = (size_t)(p - nb);
+                        unsigned long slen = 0;
+                        if (i + 0x18 <= want) memcpy(&slen, nb + i + 0x10, 8);
+                        if (slen == len) copies[t]++;
+                        p += 2;
+                    }
+                }
+            }
+        }
+        if (nf) fclose(nf);
+        free(nb);
+        for (int t = 0; t < index_count; t++) fprintf(stderr, "copies %s %d\n", tabs[t].name, copies[t]);
+    }
+    goto assign_pages;
+    if (index_count >= 8) {
+        unsigned char widgets_mem[16][0x80];
+        int have = 0;
+        memset(widgets_mem, 0, sizeof(widgets_mem));
+        for (int t = 0; t < index_count && t < 16; t++) {
+            unsigned long widget = heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0;
+            if (heap_ptr(widget) && read_mem(pid, widget, widgets_mem[t], 0x80)) have++;
+        }
+        if (have >= 8) {
+            for (unsigned off = 0; off < 0x80; off++) {
+                int ones = 0;
+                int who = -1;
+                int zeros = 0;
+                for (int t = 0; t < index_count && t < 16; t++) {
+                    if (widgets_mem[t][off] == 1) { ones++; who = t; }
+                    if (widgets_mem[t][off] == 0) zeros++;
+                }
+                if (ones == 1 && zeros >= index_count - 2) fprintf(stderr, "flag %s +%02x\n", tabs[who].name, off);
+            }
+            for (unsigned off = 0; off < 0x80; off++) {
+                int best = 0;
+                unsigned char mode = 0;
+                for (int t = 0; t < index_count && t < 16; t++) {
+                    int n = 0;
+                    for (int u = 0; u < index_count && u < 16; u++) if (widgets_mem[u][off] == widgets_mem[t][off]) n++;
+                    if (n > best) { best = n; mode = widgets_mem[t][off]; }
+                }
+                if (best >= index_count - 2) {
+                    for (int t = 0; t < index_count && t < 16; t++) {
+                        if (widgets_mem[t][off] != mode) fprintf(stderr, "widget %s +%02x\n", tabs[t].name, off);
+                    }
+                }
+            }
+        }
+    }
+    if (index_count >= 8 && tabs[0].record) {
+        unsigned long heads[6] = {
+            read_u64(pid, tabs[0].record - 0xb0),
+            read_u64(pid, tabs[0].record - 0x98),
+            read_u64(pid, tabs[0].record - 0x38),
+            read_u64(pid, tabs[0].record - 0x10),
+            read_u64(pid, tabs[0].record - 0x08),
+            tabs[0].record - 0x200
+        };
+        for (int h = 0; h < 6; h++) {
+            if (h < 5 && !heap_ptr(heads[h])) continue;
+            for (unsigned off = 0; off <= 0x200; off += 8) {
+                unsigned long v = read_u64(pid, heads[h] + off);
+                for (int t = 0; t < index_count; t++) {
+                    unsigned long widget = heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                    if (v == tabs[t].record || (widget && v == widget) || (tabs[t].inv && v == tabs[t].inv)) {
+                        fprintf(stderr, "head %d +%03x %s\n", h, off, tabs[t].name);
+                    }
+                    unsigned long first = read_u64(pid, tabs[t].record);
+                    unsigned long name_at = heap_ptr(first) ? first : tabs[t].record;
+                    if (v == name_at) fprintf(stderr, "headname %d +%03x %s\n", h, off, tabs[t].name);
+                    for (int s = 0; s < seen_count; s++) {
+                        if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, "headpage %d +%03x s%d\n", h, off, s);
+                    }
+                }
+            }
+        }
+    }
+    if (index_count >= 8 && tabs[0].record) {
+        fprintf(stderr, "hdr");
+        for (unsigned off = 4; off <= 0x200; off += 4) {
+            uint32_t v = read_u32(pid, tabs[0].record - off);
+            if (v > 0 && v < 14) fprintf(stderr, " -%03x:%u", off, v);
+        }
+        fprintf(stderr, "\n");
+        if (heap_ptr(read_u64(pid, tabs[0].record - 0xb0))) {
+            unsigned long head = read_u64(pid, tabs[0].record - 0xb0);
+            fprintf(stderr, "head");
+            for (unsigned off = 0; off <= 0x100; off += 4) {
+                uint32_t v = read_u32(pid, head + off);
+                if (v < 14) fprintf(stderr, " %x:%u", off, v);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    struct timespec done;
+    clock_gettime(CLOCK_MONOTONIC, &done);
+    fprintf(stderr, "index %d grids %d examined %d scan %ld wide12 %d mapped %d", index_count, seen_count, examined, (long)(done.tv_sec - start.tv_sec), wide12, wide_map);
+    for (int i = 0; i < wide_n; i++) fprintf(stderr, " h%u", wide_h[i]);
+    fprintf(stderr, "\n");
+    if (index_count >= 8) {
+        for (int s = 0; s < seen_count; s++) {
+            uint32_t grid_w = read_u32(pid, seen_containers[s] + GRID_W_OFF);
+            uint32_t grid_h = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+            fprintf(stderr, "stored %ux%u kind %u\n", grid_w, grid_h, read_u32(pid, seen_containers[s] + 0x1e8));
+            if (grid_w == 0 || grid_w > 24 || grid_h == 0 || grid_h > 24) continue;
+            int bucket = -1;
+            for (int b = 0; b < size_used; b++) if (size_w[b] == grid_w && size_h[b] == grid_h) bucket = b;
+            if (bucket < 0 && size_used < 16) {
+                bucket = size_used++;
+                size_w[bucket] = grid_w;
+                size_h[bucket] = grid_h;
+            }
+            if (bucket >= 0) size_n[bucket]++;
+            int stash_page = grid_w == 12 && grid_h >= 5 && grid_h <= 16;
+            if (!stash_page || !heap_ptr(read_u64(pid, seen_containers[s] + MAP_OFF))) continue;
+            int probe_n = 0;
+            walk_inventory(pid, image, seen_containers[s], 0, items, &probe_n, MAX_ITEMS);
+            unsigned long sentinel = read_u64(pid, seen_containers[s] + MAP_OFF);
+            unsigned long root = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+            int nodes = 0;
+            int slots = 0;
+            int sample_x = -1;
+            int sample_y = -1;
+            unsigned long node = root;
+            unsigned long seen_nodes[64];
+            while (heap_ptr(node) && node != sentinel && nodes < 64) {
+                int dup = 0;
+                for (int n = 0; n < nodes; n++) if (seen_nodes[n] == node) dup = 1;
+                if (dup) break;
+                seen_nodes[nodes++] = node;
+                unsigned long slotv = read_u64(pid, node + 0x28);
+                if (heap_ptr(slotv)) {
+                    slots++;
+                    if (sample_x < 0) {
+                        sample_x = (int)read_u32(pid, slotv + 8);
+                        sample_y = (int)read_u32(pid, slotv + 12);
+                    }
+                }
+                unsigned long right = read_u64(pid, node + 0x10);
+                if (heap_ptr(right) && right != sentinel && read_u8(pid, right + 0x19) == 0) node = right;
+                else {
+                    unsigned long parent = read_u64(pid, node + 8);
+                    if (!heap_ptr(parent) || parent == sentinel) break;
+                    node = parent;
+                }
+            }
+            fprintf(stderr, "page %ux%u views %d items %d nodes %d slots %d at %d,%d\n", grid_w, grid_h, seen_views[s], probe_n, nodes, slots, sample_x, sample_y);
+            fprintf(stderr, "  mapflag %u left %d right %d slot %d\n", heap_ptr(root) ? read_u8(pid, root + 0x19) : 99, heap_ptr(root) && heap_ptr(read_u64(pid, root)), heap_ptr(root) && heap_ptr(read_u64(pid, root + 0x10)), heap_ptr(root) && heap_ptr(read_u64(pid, root + 0x28)));
+            if (grid_h != 5 && grid_h >= 8) {
+                int named = tab_from_panel(pid, image, seen_view_at[s], tabs, index_count);
+                fprintf(stderr, "  named %d parents %d\n", named, tab_from_parents(pid, image, seen_view_at[s], tabs, index_count));
+                if (probe_n > 1) {
+                    unsigned long sentinel2 = read_u64(pid, seen_containers[s] + MAP_OFF);
+                    unsigned long node2 = heap_ptr(sentinel2) ? read_u64(pid, sentinel2 + 8) : 0;
+                    unsigned long slot2 = heap_ptr(node2) ? read_u64(pid, node2 + 0x28) : 0;
+                    unsigned long item2 = heap_ptr(slot2) ? read_u64(pid, slot2) : 0;
+                    if (heap_ptr(item2)) {
+                        fprintf(stderr, "  shared");
+                        for (unsigned off = 0; off <= 0x180; off += 4) {
+                            uint32_t v = read_u32(pid, item2 + off);
+                            if (v > 0 && v < 14) fprintf(stderr, " +%03x:%u", off, v);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+                for (int t = 0; t < 0 && t < index_count; t++) {
+                    if (!heap_ptr(tabs[t].inv)) continue;
+                    for (unsigned off = 0; off <= 0x100; off += 4) {
+                        uint32_t id = read_u32(pid, tabs[t].inv + off);
+                        if (id < 32) continue;
+                        int unique = 1;
+                        for (int u = 0; u < index_count && unique; u++) {
+                            if (u == t || !heap_ptr(tabs[u].inv)) continue;
+                            if (read_u32(pid, tabs[u].inv + off) == id) unique = 0;
+                        }
+                        if (!unique) continue;
+                        for (unsigned po = 0; po <= 0x220; po += 4) {
+                            if (read_u32(pid, seen_containers[s] + po) == id) {
+                                fprintf(stderr, "  idmatch %s inv+%03x box+%03x\n", tabs[t].name, off, po);
+                            }
+                        }
+                    }
+                }
+                if (0) {
+                    unsigned long queue[200];
+                    unsigned long seenq[200];
+                    int depthq[200];
+                    int qh = 0, qt = 0, nq = 0;
+                    queue[qt] = seen_view_at[s];
+                    depthq[qt++] = 0;
+                    queue[qt] = seen_containers[s];
+                    depthq[qt++] = 0;
+                    while (qh < qt && nq < 200) {
+                        unsigned long cur = queue[qh];
+                        int d = depthq[qh++];
+                        int already = 0;
+                        for (int z = 0; z < nq; z++) if (seenq[z] == cur) already = 1;
+                        if (already) continue;
+                        seenq[nq++] = cur;
+                        unsigned char blob[0x200];
+                        if (!read_mem(pid, cur, blob, sizeof(blob))) continue;
+                        for (int t = 0; t < index_count; t++) {
+                            size_t len = strlen(tabs[t].name);
+                            if (len < 3 || len > 24) continue;
+                            unsigned char pat[48];
+                            for (size_t c = 0; c < len; c++) {
+                                pat[c * 2] = (unsigned char)tabs[t].name[c];
+                                pat[c * 2 + 1] = 0;
+                            }
+                            if (memmem(blob, sizeof(blob), pat, len * 2)) fprintf(stderr, "  raw %s depth %d\n", tabs[t].name, d);
+                        }
+                        if (d >= 4) continue;
+                        for (unsigned off = 0; off + 8 <= sizeof(blob); off += 8) {
+                            unsigned long next = 0;
+                            memcpy(&next, blob + off, 8);
+                            if (!heap_ptr(next) || in_image(image, next) || qt >= 200) continue;
+                            queue[qt] = next;
+                            depthq[qt++] = d + 1;
+                        }
+                    }
+                }
+                for (unsigned off = 0; off <= 0x300; off += 8) {
+                    unsigned long p = read_u64(pid, seen_view_at[s] + off);
+                    if (!heap_ptr(p) || in_image(image, p)) continue;
+                    unsigned char blob[0x200];
+                    if (!read_mem(pid, p, blob, sizeof(blob))) continue;
+                    for (int t = 0; t < index_count; t++) {
+                        size_t len = strlen(tabs[t].name);
+                        if (len < 3 || len > 24) continue;
+                        unsigned char pat[48];
+                        for (size_t c = 0; c < len; c++) {
+                            pat[c * 2] = (unsigned char)tabs[t].name[c];
+                            pat[c * 2 + 1] = 0;
+                        }
+                        if (memmem(blob, sizeof(blob), pat, len * 2)) fprintf(stderr, "  viewtext %s +%03x\n", tabs[t].name, off);
+                    }
+                    for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                        unsigned long q = 0;
+                        memcpy(&q, blob + o2, 8);
+                        if (!heap_ptr(q) || in_image(image, q)) continue;
+                        unsigned char blob2[0x180];
+                        if (!read_mem(pid, q, blob2, sizeof(blob2))) continue;
+                        for (int t = 0; t < index_count; t++) {
+                            size_t len = strlen(tabs[t].name);
+                            if (len < 3 || len > 24) continue;
+                            unsigned char pat[48];
+                            for (size_t c = 0; c < len; c++) {
+                                pat[c * 2] = (unsigned char)tabs[t].name[c];
+                                pat[c * 2 + 1] = 0;
+                            }
+                            if (memmem(blob2, sizeof(blob2), pat, len * 2)) fprintf(stderr, "  viewtext2 %s +%03x +%03x\n", tabs[t].name, off, o2);
+                        }
+                    }
+                    for (int t = 0; t < 0; t++) {
+                        size_t len = 0;
+                        if (len) fprintf(stderr, "  viewtext %s +%03x\n", tabs[t].name, off);
+                    }
+                }
+                for (int t = 0; t < index_count; t++) {
+                    unsigned long roots[3] = {tabs[t].record, tabs[t].inv, heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0};
+                    unsigned spans[3] = {0xb0, 0x400, 0x200};
+                    for (int r = 0; r < 3; r++) {
+                        if (!heap_ptr(roots[r])) continue;
+                        for (unsigned off = 0; off <= spans[r]; off += 8) {
+                            unsigned long v = read_u64(pid, roots[r] + off);
+                            if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, "  tab %s root %d +%03x\n", tabs[t].name, r, off);
+                            if (!heap_ptr(v) || in_image(image, v)) continue;
+                            for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                                unsigned long w = read_u64(pid, v + o2);
+                                if (w == seen_containers[s] || w == seen_view_at[s]) fprintf(stderr, "  tab %s root %d +%03x hop +%03x\n", tabs[t].name, r, off, o2);
+                            }
+                        }
+                    }
+                }
+                if (probe_n > 0) {
+                    fprintf(stderr, "  viewints");
+                    for (unsigned off = 0; off <= 0x300; off += 4) {
+                        uint32_t v = read_u32(pid, seen_view_at[s] + off);
+                        if (v > 0 && v < 14) fprintf(stderr, " +%03x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n  boxints");
+                    for (unsigned off = 0; off <= 0x220; off += 4) {
+                        uint32_t v = read_u32(pid, seen_containers[s] + off);
+                        if (v > 0 && v < 14) fprintf(stderr, " +%03x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                for (int t = 0; t < index_count; t++) {
+                    if (tabs[t].inv && tabs[t].inv == seen_containers[s]) fprintf(stderr, "  inv is box %s\n", tabs[t].name);
+                    for (unsigned off = 0; off <= 0x280; off += 8) {
+                        unsigned long v = read_u64(pid, seen_containers[s] + off);
+                        if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, "  box has inv %s +%03x\n", tabs[t].name, off);
+                        if (tabs[t].record && v == tabs[t].record) fprintf(stderr, "  box has record %s +%03x\n", tabs[t].name, off);
+                    }
+                    for (unsigned off = 0; off <= 0x300; off += 8) {
+                        unsigned long v = read_u64(pid, seen_view_at[s] + off);
+                        if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, "  view has inv %s +%03x\n", tabs[t].name, off);
+                        if (tabs[t].record && v == tabs[t].record) fprintf(stderr, "  view has record %s +%03x\n", tabs[t].name, off);
+                    }
+                }
+                if (probe_n > 0) {
+                    for (unsigned off = 0; off <= 0x200; off += 4) {
+                        uint32_t v = read_u32(pid, seen_containers[s] + off);
+                        uint32_t prev = off >= 4 ? read_u32(pid, seen_containers[s] + off - 4) : 1;
+                        if (v > 0 && v < 14 && prev == 0) fprintf(stderr, "  box+%03x %u\n", off, v);
+                    }
+                }
+                unsigned long sentinel = read_u64(pid, seen_containers[s] + MAP_OFF);
+                unsigned long node = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+                unsigned long slotv = heap_ptr(node) ? read_u64(pid, node + 0x28) : 0;
+                unsigned long item = heap_ptr(slotv) ? read_u64(pid, slotv) : 0;
+                if (heap_ptr(item)) {
+                    for (unsigned off = 0; off <= 0x180; off += 4) {
+                        uint32_t v = read_u32(pid, item + off);
+                        if (v < 16) fprintf(stderr, "  item+%03x %u\n", off, v);
+                    }
+                }
+                for (int t = 0; t < index_count; t++) {
+                    unsigned long widget = heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                    if (tab_reaches(pid, image, tabs[t].inv, seen_containers[s]) || tab_reaches(pid, image, widget, seen_containers[s]) || tab_reaches(pid, image, tabs[t].record, seen_containers[s])) {
+                        fprintf(stderr, "  reaches %s\n", tabs[t].name);
+                    }
+                }
+            }
+            if (seen_views[s] >= 20) {
+                unsigned char body[0x280];
+                if (read_mem(pid, seen_containers[s], body, sizeof(body))) {
+                    for (unsigned off = 0x100; off + 8 <= sizeof(body); off += 8) {
+                        unsigned long cand = 0;
+                        memcpy(&cand, body + off, 8);
+                        if (!heap_ptr(cand)) continue;
+                        unsigned long child = read_u64(pid, cand + 8);
+                        if (!heap_ptr(child)) continue;
+                        int found = 0;
+                        unsigned long cursor = child;
+                        for (int step = 0; step < 8 && heap_ptr(cursor) && cursor != cand; step++) {
+                            if (heap_ptr(read_u64(pid, cursor + 0x28))) found++;
+                            cursor = read_u64(pid, cursor + 0x10);
+                        }
+                        if (found >= 3) fprintf(stderr, "  map +%03x slots %d\n", off, found);
+                    }
+                }
+            }
+        }
+    }
+    for (int b = 0; b < size_used; b++) fprintf(stderr, "size %ux%u x%d\n", size_w[b], size_h[b], size_n[b]);
+    unsigned long target = 0;
+    unsigned long target_view = 0;
+    for (int s = 0; s < seen_count; s++) {
+        uint32_t page_h = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+        if (page_h >= 8 && page_h <= 12 && page_h != 5) {
+            target = seen_containers[s];
+            target_view = seen_view_at[s];
+            break;
+        }
+    }
+    if (index_count >= 8 && seen_count > 0) {
+        unsigned long wraps[8];
+        int nwraps = 0;
+        /* filled below if holders are known; search wrappers after holder pass */
+        (void)wraps;
+        (void)nwraps;
+    }
+    if (0 && index_count >= 8 && seen_count > 0) {
+        FILE *nf = fopen(path, "r");
+        unsigned char *nb = malloc(1 << 20);
+        char nl[1024];
+        int name_hits = 0;
+        while (nf && nb && name_hits < 40 && fgets(nl, sizeof(nl), nf)) {
+            if (strstr(nl, "/") || strstr(nl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(nl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size && name_hits < 40; off += (1 << 20) - 8) {
+                size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, nb, want)) continue;
+                for (int t = 0; t < index_count && name_hits < 40; t++) {
+                    size_t len = strlen(tabs[t].name);
+                    if (len < 3 || len > 24) continue;
+                    unsigned char pat[52];
+                    for (size_t c = 0; c < len; c++) {
+                        pat[c * 2] = (unsigned char)tabs[t].name[c];
+                        pat[c * 2 + 1] = 0;
+                    }
+                    unsigned char *p = nb;
+                    size_t left = want;
+                    while (left >= len * 2 && (p = memmem(p, left, pat, len * 2)) != NULL) {
+                        size_t i = (size_t)(p - nb);
+                        unsigned long at = a + off + i;
+                        int in_sidebar = tabs[0].record && at + 0x40 >= tabs[0].record && at <= tabs[0].record + (unsigned long)index_count * SIDEBAR_STRIDE;
+                        if (!in_sidebar) {
+                            for (int back = 0; back <= 0x80; back += 8) {
+                                unsigned long obj = at - (unsigned)back;
+                                for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                                    unsigned long v = read_u64(pid, obj + o2);
+                                    for (int s = 0; s < seen_count; s++) {
+                                        if (v == seen_containers[s] || v == seen_view_at[s]) {
+                                            fprintf(stderr, "label %s s%d back %d +%x\n", tabs[t].name, s, back, o2);
+                                            name_hits++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        p += 2;
+                        left = want - (size_t)(p - nb);
+                    }
+                }
+            }
+        }
+        if (nf) fclose(nf);
+        free(nb);
+        fprintf(stderr, "labels %d\n", name_hits);
+    }
+    if (index_count >= 8) {
+        for (int t = 0; t < index_count; t++) {
+            unsigned long inv = tabs[t].inv;
+            {
+                unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                unsigned long vt = heap_ptr(widget) ? read_u64(pid, widget) : 0;
+                fprintf(stderr, "col %s %08x nameptr %d widget %d ui %d", tabs[t].name, read_u32(pid, tabs[t].record + SIDEBAR_COLOR_OFF), heap_ptr(read_u64(pid, tabs[t].record)), heap_ptr(widget), vt >= image && vt < image + IMAGE_SIZE);
+            if (heap_ptr(tabs[t].inv)) {
+                for (unsigned off = 0; off <= 0x300; off += 8) {
+                    unsigned long child = read_u64(pid, tabs[t].inv + off);
+                    if (!heap_ptr(child) || in_image(image, child)) continue;
+                    uint32_t gw = read_u32(pid, child + GRID_W_OFF);
+                    uint32_t gh = read_u32(pid, child + GRID_H_OFF);
+                    unsigned long map = read_u64(pid, child + MAP_OFF);
+                    if (gw >= 1 && gw <= 24 && gh >= 1 && gh <= 24 && heap_ptr(map)) {
+                        int probe_n = 0;
+                        walk_inventory(pid, image, child, 0, items, &probe_n, MAX_ITEMS);
+                        fprintf(stderr, " invgrid %s +%x %ux%u items %d", tabs[t].name, off, gw, gh, probe_n);
+                    }
+                    for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                        unsigned long grand = read_u64(pid, child + o2);
+                        if (!heap_ptr(grand) || in_image(image, grand)) continue;
+                        uint32_t gw2 = read_u32(pid, grand + GRID_W_OFF);
+                        uint32_t gh2 = read_u32(pid, grand + GRID_H_OFF);
+                        unsigned long map2 = read_u64(pid, grand + MAP_OFF);
+                        if (gw2 >= 1 && gw2 <= 24 && gh2 >= 1 && gh2 <= 24 && heap_ptr(map2)) {
+                            int probe_n = 0;
+                            walk_inventory(pid, image, grand, 0, items, &probe_n, MAX_ITEMS);
+                            if (probe_n > 0) fprintf(stderr, " invgrid2 %s +%x +%x %ux%u items %d", tabs[t].name, off, o2, gw2, gh2, probe_n);
+                        }
+                    }
+                }
+            }
+                for (unsigned off = 0; off < 0xB0; off += 8) {
+                    unsigned long p = read_u64(pid, tabs[t].record + off);
+                    if (!heap_ptr(p) || in_image(image, p)) continue;
+                    unsigned long pvt = read_u64(pid, p);
+                    if (pvt >= image && pvt < image + IMAGE_SIZE) fprintf(stderr, " ui+%x", off);
+                }
+                fprintf(stderr, "\n");
+            }
+            {
+                unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                if (heap_ptr(button)) {
+                    for (unsigned off = 0; off <= 0x400; off += 8) {
+                        unsigned long v = read_u64(pid, button + off);
+                        for (int s = 0; s < seen_count; s++) {
+                            if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, "btn %s +%x s%d\n", tabs[t].name, off, s);
+                        }
+                        if (!heap_ptr(v) || in_image(image, v)) continue;
+                        for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                            unsigned long w = read_u64(pid, v + o2);
+                            for (int s = 0; s < seen_count; s++) {
+                                if (w == seen_containers[s] || w == seen_view_at[s]) fprintf(stderr, "btn2 %s +%x +%x s%d\n", tabs[t].name, off, o2, s);
+                            }
+                        }
+                    }
+                }
+            }
+            if (heap_ptr(tabs[t].inv)) {
+                for (unsigned off = 0; off <= 0x200; off += 8) {
+                    unsigned long child = read_u64(pid, tabs[t].inv + off);
+                    if (!heap_ptr(child) || in_image(image, child)) continue;
+                    for (unsigned o2 = 0; o2 <= 0x800; o2 += 8) {
+                        unsigned long v = read_u64(pid, child + o2);
+                        for (int s = 0; s < seen_count; s++) {
+                            if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, "invchild %s +%x +%x s%d\n", tabs[t].name, off, o2, s);
+                        }
+                    }
+                }
+                for (unsigned off = 0; off <= 0x2000; off += 8) {
+                    unsigned long v = read_u64(pid, tabs[t].inv + off);
+                    for (int s = 0; s < seen_count; s++) {
+                        if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, "far %s +%x s%d\n", tabs[t].name, off, s);
+                    }
+                }
+            }
+            fprintf(stderr, "inv %s %d", tabs[t].name, heap_ptr(inv) ? 1 : 0);
+            {
+                unsigned long widget = heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                fprintf(stderr, " w");
+                if (heap_ptr(widget)) {
+                    for (unsigned off = 0; off <= 0x120; off += 4) {
+                        uint32_t v = read_u32(pid, widget + off);
+                        if (v == (uint32_t)t) fprintf(stderr, " %x", off);
+                    }
+                }
+                fprintf(stderr, " r");
+                for (unsigned off = 0; off <= 0xA8; off += 4) {
+                    if (read_u32(pid, tabs[t].record + off) == (uint32_t)t) fprintf(stderr, " %x", off);
+                }
+            }
+            if (heap_ptr(inv)) {
+                for (unsigned off = 0; off <= 0x80; off += 4) {
+                    uint32_t v = read_u32(pid, inv + off);
+                    if (v > 0 && v < 100000) fprintf(stderr, " %x:%u", off, v);
+                }
+            }
+            if (!heap_ptr(inv)) {
+                fprintf(stderr, "\n");
+                continue;
+            }
+            for (unsigned off = 0; off <= 0x200; off += 8) {
+                unsigned long v = read_u64(pid, inv + off);
+                for (int s = 0; s < seen_count; s++) {
+                    if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, " hit +%x s%d", off, s);
+                }
+                if (!heap_ptr(v) || in_image(image, v)) continue;
+                uint32_t gw = read_u32(pid, v + GRID_W_OFF);
+                uint32_t gh = read_u32(pid, v + GRID_H_OFF);
+                if (gw >= 1 && gw <= 24 && gh >= 1 && gh <= 24) fprintf(stderr, " grid +%x %ux%u", off, gw, gh);
+                for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                    unsigned long w = read_u64(pid, v + o2);
+                    for (int s = 0; s < seen_count; s++) {
+                        if (w == seen_containers[s] || w == seen_view_at[s]) fprintf(stderr, " hop +%x +%x s%d", off, o2, s);
+                    }
+                    if (!heap_ptr(w) || in_image(image, w)) continue;
+                    uint32_t gw2 = read_u32(pid, w + GRID_W_OFF);
+                    uint32_t gh2 = read_u32(pid, w + GRID_H_OFF);
+                    if (gw2 >= 1 && gw2 <= 24 && gh2 >= 1 && gh2 <= 24) fprintf(stderr, " g2 +%x +%x %ux%u", off, o2, gw2, gh2);
+                }
+            }
+            fprintf(stderr, "\n");
+            unsigned long roots[3] = {tabs[t].record, tabs[t].inv, heap_ptr(tabs[t].record) ? read_u64(pid, tabs[t].record + 0x20) : 0};
+            for (int r = 0; r < 3; r++) {
+                if (!heap_ptr(roots[r])) continue;
+                for (unsigned off = 0; off <= 0x800; off += 8) {
+                    unsigned long v = read_u64(pid, roots[r] + off);
+                    for (int s = 0; s < seen_count; s++) {
+                        if (v == seen_containers[s] || v == seen_view_at[s]) fprintf(stderr, "own %s r%d +%x s%d\n", tabs[t].name, r, off, s);
+                    }
+                    if (!heap_ptr(v) || in_image(image, v)) continue;
+                    unsigned long begin = v;
+                    unsigned long end = read_u64(pid, roots[r] + off + 8);
+                    if (heap_ptr(end) && end > begin && end - begin < 0x2000) {
+                        for (unsigned long at = begin; at + 8 <= end; at += 8) {
+                            unsigned long w = read_u64(pid, at);
+                            for (int s = 0; s < seen_count; s++) {
+                                if (w == seen_containers[s] || w == seen_view_at[s]) fprintf(stderr, "vec %s r%d +%x s%d\n", tabs[t].name, r, off, s);
+                            }
+                        }
+                    }
+                    for (unsigned o2 = 0; o2 <= 0x400; o2 += 8) {
+                        unsigned long w = read_u64(pid, v + o2);
+                        for (int s = 0; s < seen_count; s++) {
+                            if (w == seen_containers[s] || w == seen_view_at[s]) fprintf(stderr, "own2 %s r%d +%x +%x s%d\n", tabs[t].name, r, off, o2, s);
+                        }
+                    }
+                }
+            }
+        }
+        unsigned long wrap_addr[8];
+        int wrap_page[8];
+        int nwrap = 0;
+        for (int s = 0; s < seen_count; s++) {
+            fprintf(stderr, "box %d", s);
+            for (unsigned off = 0; off <= 0x200; off += 8) {
+                unsigned long v = read_u64(pid, seen_containers[s] + off);
+                for (int t = 0; t < index_count; t++) {
+                    if (heap_ptr(tabs[t].inv) && v == tabs[t].inv) fprintf(stderr, " inv %s +%x", tabs[t].name, off);
+                    if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " rec %s +%x", tabs[t].name, off);
+                }
+            }
+            for (unsigned off = 0; off <= 0x300; off += 8) {
+                unsigned long v = read_u64(pid, seen_view_at[s] + off);
+                for (int t = 0; t < index_count; t++) {
+                    if (heap_ptr(tabs[t].inv) && v == tabs[t].inv) fprintf(stderr, " vinv %s +%x", tabs[t].name, off);
+                    if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " vrec %s +%x", tabs[t].name, off);
+                }
+            }
+            unsigned long roots[2] = {seen_containers[s], seen_view_at[s]};
+            for (int r = 0; r < 2; r++) {
+                for (unsigned off = 0; off <= 0x300; off += 8) {
+                    unsigned long v = read_u64(pid, roots[r] + off);
+                    if (!heap_ptr(v) || in_image(image, v)) continue;
+                    for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                        unsigned long w = read_u64(pid, v + o2);
+                        for (int t = 0; t < index_count; t++) {
+                            if (heap_ptr(tabs[t].inv) && w == tabs[t].inv) fprintf(stderr, " hopinv %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                            if (tabs[t].record && w == tabs[t].record) fprintf(stderr, " hoprec %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                        }
+                        if (!heap_ptr(w) || in_image(image, w)) continue;
+                        for (unsigned o3 = 0; o3 <= 0x80; o3 += 8) {
+                            unsigned long z = read_u64(pid, w + o3);
+                            for (int t = 0; t < index_count; t++) {
+                                if (heap_ptr(tabs[t].inv) && z == tabs[t].inv) fprintf(stderr, " hop3inv %s r%d +%x +%x +%x", tabs[t].name, r, off, o2, o3);
+                            }
+                        }
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+            unsigned long view = seen_view_at[s];
+            fprintf(stderr, "vis %d", s);
+            for (unsigned off = 0; off <= 0x80; off += 4) {
+                uint32_t v = read_u32(pid, view + off);
+                if (v <= 2) fprintf(stderr, " %x:%u", off, v);
+            }
+            fprintf(stderr, "\n");
+            fprintf(stderr, "near %d", s);
+            for (unsigned back = 0; back <= 0x2000; back += 8) {
+                unsigned long p = read_u64(pid, view - back);
+                for (int t = 0; t < index_count; t++) {
+                    if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s -%x", tabs[t].name, back);
+                    if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s -%x", tabs[t].name, back);
+                }
+                unsigned long q = read_u64(pid, seen_containers[s] - back);
+                for (int t = 0; t < index_count; t++) {
+                    if (tabs[t].record && q == tabs[t].record) fprintf(stderr, " brec %s -%x", tabs[t].name, back);
+                    if (tabs[t].inv && q == tabs[t].inv) fprintf(stderr, " binv %s -%x", tabs[t].name, back);
+                }
+            }
+            fprintf(stderr, "\n");
+            fprintf(stderr, "climb %d", s);
+            for (unsigned off = 0; off <= 0x300; off += 8) {
+                unsigned long node = read_u64(pid, view + off);
+                for (int depth = 0; depth < 8 && heap_ptr(node) && !in_image(image, node); depth++) {
+                    for (int t = 0; t < index_count; t++) {
+                        if (node == tabs[t].record || (tabs[t].inv && node == tabs[t].inv)) fprintf(stderr, " %s from +%x d%d", tabs[t].name, off, depth);
+                    }
+                    unsigned long next = read_u64(pid, node + 0xB8);
+                    if (!heap_ptr(next) || next == node) {
+                        next = read_u64(pid, node + 0xC0);
+                    }
+                    if (!heap_ptr(next) || next == node || in_image(image, next)) break;
+                    node = next;
+                }
+            }
+            fprintf(stderr, "\n");
+            fprintf(stderr, "kids %d", s);
+            for (unsigned off = 0; off <= 0x300; off += 8) {
+                unsigned long child = read_u64(pid, view + off);
+                if (!heap_ptr(child) || in_image(image, child)) continue;
+                unsigned long vt = read_u64(pid, child);
+                if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                    unsigned long p = read_u64(pid, child + o2);
+                    if (p == view) fprintf(stderr, " back +%x+%x", off, o2);
+                    for (int t = 0; t < index_count; t++) {
+                        if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                        if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+            fprintf(stderr, "tree %d", s);
+            {
+                unsigned long queue[128];
+                int depthq[128];
+                unsigned long seenq[128];
+                int qh = 0, qt = 0, ns = 0;
+                queue[qt] = view;
+                depthq[qt++] = 0;
+                while (qh < qt && ns < 96) {
+                    unsigned long cur = queue[qh];
+                    int d = depthq[qh++];
+                    int already = 0;
+                    for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                    if (already) continue;
+                    seenq[ns++] = cur;
+                    for (unsigned off = 0; off <= 0x180; off += 8) {
+                        char nm[96];
+                        if (read_wstring(pid, cur + off, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) {
+                                if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " %s@%d+%x", tabs[t].name, d, off);
+                            }
+                        }
+                        unsigned long next = read_u64(pid, cur + off);
+                        if (heap_ptr(next) && !in_image(image, next) && read_wstring(pid, next, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) {
+                                if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " p%s@%d+%x", tabs[t].name, d, off);
+                            }
+                        }
+                        if (d >= 3 || !heap_ptr(next) || in_image(image, next) || qt >= 128) continue;
+                        unsigned long nvt = read_u64(pid, next);
+                        if (nvt < image || nvt >= image + IMAGE_SIZE) continue;
+                        queue[qt] = next;
+                        depthq[qt++] = d + 1;
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+            fprintf(stderr, "plain %d", s);
+            for (unsigned off = 0; off <= 0x300; off += 8) {
+                unsigned long v = read_u64(pid, view + off);
+                if (!heap_ptr(v) || in_image(image, v)) continue;
+                unsigned long vt = read_u64(pid, v);
+                if (vt >= image && vt < image + IMAGE_SIZE) continue;
+                fprintf(stderr, " +%x", off);
+                for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                    unsigned long p = read_u64(pid, v + o2);
+                    for (int t = 0; t < index_count; t++) {
+                        if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                        if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                    }
+                    char nm[96];
+                    if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+            fprintf(stderr, "vfields %d", s);
+            for (unsigned off = 0; off <= 0x300; off += 8) {
+                unsigned long v = read_u64(pid, view + off);
+                if (!heap_ptr(v) || in_image(image, v)) continue;
+                unsigned long vt = read_u64(pid, v);
+                if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                fprintf(stderr, " +%x", off);
+            }
+            fprintf(stderr, "\n");
+            unsigned long parentish = read_u64(pid, view + 0xB8);
+            fprintf(stderr, "b8 %d heap %d image %d raw %lx b0 %lx c0 %lx c8 %lx\n", s, heap_ptr(parentish), in_image(image, parentish), parentish, read_u64(pid, view + 0xB0), read_u64(pid, view + 0xC0), read_u64(pid, view + 0xC8));
+            if (s == 0) {
+                FILE *sf = fopen(path, "r");
+                unsigned char *sb = malloc(1 << 20);
+                char sl[1024];
+                int hits = 0;
+                while (sf && sb && hits < 12 && fgets(sl, sizeof(sl), sf)) {
+                    if (strstr(sl, "/")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(sl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (perms[0] != 'r' || perms[1] != 'w' || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && hits < 12; off += (1 << 20) - 8) {
+                        size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (want < 8 || !read_mem(pid, a + off, sb, want)) continue;
+                        for (size_t i = 0; i + 8 <= want && hits < 12; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, sb + i, 8);
+                            if (value != view) continue;
+                            unsigned long at = a + off + i;
+                            if (at >= view && at < view + 0x320) continue;
+                            fprintf(stderr, "viewhold %lx\n", at);
+                            hits++;
+                        }
+                        for (size_t i = 0; i + 8 <= want && hits < 12; i += 4) {
+                            if ((i & 7) == 0) continue;
+                            unsigned long value = 0;
+                            memcpy(&value, sb + i, 8);
+                            if (value != view) continue;
+                            unsigned long at = a + off + i;
+                            if (at >= view && at < view + 0x320) continue;
+                            fprintf(stderr, "viewhold4 %lx\n", at);
+                            hits++;
+                        }
+                    }
+                }
+                if (sf) fclose(sf);
+                free(sb);
+                fprintf(stderr, "viewholds %d extra %d\n", hits, extra_n);
+                {
+                    FILE *pf = fopen(path, "r");
+                    unsigned char *pb = malloc(1 << 20);
+                    char pl[1024];
+                    int ph = 0;
+                    while (pf && pb && ph < 8 && fgets(pl, sizeof(pl), pf)) {
+                        if (!strstr(pl, "/")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(pl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (perms[0] != 'r' || perms[1] != 'w' || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && ph < 8; off += (1 << 20) - 8) {
+                            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (want < 8 || !read_mem(pid, a + off, pb, want)) continue;
+                            for (size_t i = 0; i + 8 <= want && ph < 8; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, pb + i, 8);
+                                if (value != view) continue;
+                                fprintf(stderr, "filehold\n");
+                                ph++;
+                            }
+                        }
+                    }
+                    if (pf) fclose(pf);
+                    free(pb);
+                    fprintf(stderr, "fileholds %d\n", ph);
+                }
+                for (int e = 0; e < extra_n; e++) {
+                    FILE *ef = fopen(path, "r");
+                    unsigned char *eb = malloc(1 << 20);
+                    char el[1024];
+                    int eh = 0;
+                    while (ef && eb && eh < 4 && fgets(el, sizeof(el), ef)) {
+                        if (strstr(el, "/")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(el, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (perms[0] != 'r' || perms[1] != 'w' || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && eh < 4; off += (1 << 20) - 8) {
+                            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (want < 8 || !read_mem(pid, a + off, eb, want)) continue;
+                            for (size_t i = 0; i + 8 <= want && eh < 4; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, eb + i, 8);
+                                if (value != extra_views[e]) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= extra_views[e] && at < extra_views[e] + 0x320) continue;
+                                fprintf(stderr, "extrahold %d\n", e);
+                                eh++;
+                            }
+                        }
+                    }
+                    if (ef) fclose(ef);
+                    free(eb);
+                    fprintf(stderr, "extraholds %d %d\n", e, eh);
+                }
+            }
+            for (int which = 0; which < 2; which++) {
+                unsigned long base = which ? seen_containers[s] : view;
+                fprintf(stderr, "before %d %s", s, which ? "box" : "view");
+                for (unsigned back = 8; back <= 0x400; back += 8) {
+                    unsigned long vt = read_u64(pid, base - back);
+                    if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                    fprintf(stderr, " -%x", back);
+                    unsigned long obj = base - back;
+                    for (unsigned off = 0; off <= 0x200; off += 8) {
+                        char nm[96];
+                        if (read_wstring(pid, obj + off, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                        }
+                        unsigned long p = read_u64(pid, obj + off);
+                        for (int t = 0; t < index_count; t++) {
+                            if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                            if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                        }
+                    }
+                    break;
+                }
+                fprintf(stderr, "\n");
+            }
+            if (read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11 && read_u32(pid, seen_containers[s] + GRID_H_OFF) <= 12) {
+                unsigned long sentinel = read_u64(pid, seen_containers[s] + MAP_OFF);
+                unsigned long root = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+                unsigned long node = root;
+                unsigned long item = 0;
+                for (int g = 0; g < 64 && heap_ptr(node) && node != sentinel; g++) {
+                    unsigned long value = read_u64(pid, node + 0x28);
+                    if (heap_ptr(value)) {
+                        item = read_u64(pid, value);
+                        if (heap_ptr(item)) break;
+                    }
+                    node = read_u64(pid, node);
+                    if (node == root) break;
+                }
+                fprintf(stderr, "shared %d", s);
+                {
+                    unsigned long items_on[64];
+                    int ni = 0;
+                    unsigned long sent = read_u64(pid, seen_containers[s] + MAP_OFF);
+                    unsigned long nd = heap_ptr(sent) ? read_u64(pid, sent + 8) : 0;
+                    unsigned long stack[128];
+                    int sp = 0;
+                    if (heap_ptr(nd)) stack[sp++] = nd;
+                    unsigned long seen_nodes[128];
+                    int sn = 0;
+                    while (sp > 0 && ni < 64 && sn < 128) {
+                        unsigned long cur = stack[--sp];
+                        if (!heap_ptr(cur) || cur == sent) continue;
+                        int dup = 0;
+                        for (int z = 0; z < sn; z++) if (seen_nodes[z] == cur) dup = 1;
+                        if (dup) continue;
+                        seen_nodes[sn++] = cur;
+                        if (read_u8(pid, cur + 0x19) != 0) continue;
+                        unsigned long value = read_u64(pid, cur + 0x28);
+                        if (heap_ptr(value)) {
+                            unsigned long ip = read_u64(pid, value);
+                            if (heap_ptr(ip)) items_on[ni++] = ip;
+                        }
+                        unsigned long left = read_u64(pid, cur);
+                        unsigned long right = read_u64(pid, cur + 0x10);
+                        if (heap_ptr(left) && sp < 126) stack[sp++] = left;
+                        if (heap_ptr(right) && sp < 126) stack[sp++] = right;
+                    }
+                    fprintf(stderr, " n%d", ni);
+                    if (ni >= 2) {
+                        for (unsigned off = 0; off <= 0x100; off += 4) {
+                            uint32_t firstv = read_u32(pid, items_on[0] + off);
+                            int same = 1;
+                            for (int z = 1; z < ni; z++) if (read_u32(pid, items_on[z] + off) != firstv) same = 0;
+                            if (same && firstv < 64) fprintf(stderr, " %x:%u", off, firstv);
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                fprintf(stderr, "itemp %d", s);
+                if (heap_ptr(item)) {
+                    for (unsigned off = 0; off <= 0x120; off += 8) {
+                        unsigned long p = read_u64(pid, item + off);
+                        if (p == seen_containers[s]) fprintf(stderr, " box+%x", off);
+                        if (!heap_ptr(p) || in_image(image, p)) continue;
+                        for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                            unsigned long q = read_u64(pid, p + o2);
+                            if (q == seen_containers[s]) fprintf(stderr, " box2+%x+%x", off, o2);
+                            for (int t = 0; t < index_count; t++) {
+                                if (tabs[t].inv && q == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                if (tabs[t].record && q == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                            }
+                        }
+                    }
+                }
+                fprintf(stderr, "\n");
+                fprintf(stderr, "itemf %d", s);
+                if (heap_ptr(item)) {
+                    for (unsigned off = 0; off <= 0xC0; off += 4) {
+                        uint32_t v = read_u32(pid, item + off);
+                        if (v < 64) fprintf(stderr, " %x:%u", off, v);
+                    }
+                }
+                fprintf(stderr, "\n");
+                fprintf(stderr, "ids %d", s);
+                for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                    uint32_t v = read_u32(pid, seen_containers[s] + off);
+                    if (v >= 100 && v < 400) fprintf(stderr, " %x:%u", off, v);
+                }
+                fprintf(stderr, "\n");
+                fprintf(stderr, "small %d", s);
+                for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                    uint32_t v = read_u32(pid, seen_containers[s] + off);
+                    if (v < 14) fprintf(stderr, " %x:%u", off, v);
+                }
+                fprintf(stderr, "\n");
+                fprintf(stderr, "boxf %d", s);
+                for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                    uint32_t v = read_u32(pid, seen_containers[s] + off);
+                    if (v < 32) fprintf(stderr, " %x:%u", off, v);
+                }
+                fprintf(stderr, "\n");
+            }
+            if (read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11 && read_u32(pid, seen_containers[s] + GRID_H_OFF) <= 12 && s < 4) {
+                FILE *vf = fopen(path, "r");
+                unsigned char *vb = malloc(1 << 20);
+                char vl[1024];
+                int vh = 0;
+                while (vf && vb && vh < 8 && fgets(vl, sizeof(vl), vf)) {
+                    if (strstr(vl, "/") || strstr(vl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(vl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && vh < 8; off += (1 << 20) - 8) {
+                        size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, vb, want)) continue;
+                        for (size_t i = 0; i + 8 <= want && vh < 8; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, vb + i, 8);
+                            if (value != seen_containers[s]) continue;
+                            unsigned long at = a + off + i;
+                            if (at >= view && at < view + 0x320) continue;
+                            if (at >= seen_containers[s] && at < seen_containers[s] + 0x200) continue;
+                            unsigned long maybe_view = at >= 0x168 ? at - 0x168 : 0;
+                            int is_view = maybe_view && read_u64(pid, maybe_view) == image + ITEM_VIEW_RVA;
+                            fprintf(stderr, "hold %s viewish %d", value == view ? "view" : "box", is_view);
+                            {
+                                unsigned char around[0x200];
+                                unsigned long base = at > 0x100 ? at - 0x100 : at;
+                                if (read_mem(pid, base, around, sizeof(around))) {
+                                    for (int t = 0; t < index_count; t++) {
+                                        size_t len = strlen(tabs[t].name);
+                                        if (len < 3) continue;
+                                        if (memmem(around, sizeof(around), tabs[t].name, len)) fprintf(stderr, " ascii %s", tabs[t].name);
+                                    }
+                                }
+                            }
+                            if (at >= 0x28) {
+                                unsigned long node = at - 0x28;
+                                uint32_t key = read_u32(pid, node + 0x20);
+                                fprintf(stderr, " key %u flag %u", key, read_u8(pid, node + 0x19));
+                                if (key > 0 && key < 10000 && nwrap < 8) {
+                                    wrap_addr[nwrap] = at - 0x58;
+                                    wrap_page[nwrap] = s;
+                                    nwrap++;
+                                    fprintf(stderr, "wrapsmall %d", s);
+                                    for (unsigned off = 0; off <= 0xB0; off += 4) {
+                                        uint32_t v = read_u32(pid, at - 0x58 + off);
+                                        if (v < 14) fprintf(stderr, " %x:%u", off, v);
+                                    }
+                                    fprintf(stderr, "\n");
+                                    fprintf(stderr, "wrapnear %d", s);
+                                    for (unsigned back = 0; back <= 0x2000; back += 8) {
+                                        unsigned long p = read_u64(pid, at - 0x58 - back);
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s -%x", tabs[t].name, back);
+                                            if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s -%x", tabs[t].name, back);
+                                        }
+                                    }
+                                    fprintf(stderr, "\n");
+                                }
+                                if (key > 0 && key < 10000) {
+                                    unsigned long wrap = at - 0x58;
+                                    for (unsigned off = 0; off <= 0xC0; off += 8) {
+                                        char nm[96];
+                                        if (read_wstring(pid, wrap + off, nm, sizeof(nm))) {
+                                            for (int t = 0; t < index_count; t++) {
+                                                if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " wrapname %s +%x", tabs[t].name, off);
+                                            }
+                                        }
+                                        unsigned long p = read_u64(pid, wrap + off);
+                                        if (heap_ptr(p) && !in_image(image, p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                                            for (int t = 0; t < index_count; t++) {
+                                                if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " wrapstr %s +%x", tabs[t].name, off);
+                                            }
+                                        }
+                                    }
+                                    for (unsigned off = 0; off <= 0xC0; off += 8) {
+                                        unsigned long p = read_u64(pid, wrap + off);
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " wrapinv %s +%x", tabs[t].name, off);
+                                            if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " wraprec %s +%x", tabs[t].name, off);
+                                        }
+                                    }
+                                    for (int t = 0; t < index_count; t++) {
+                                        unsigned long roots[3] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0};
+                                        for (int r = 0; r < 3; r++) {
+                                            if (!heap_ptr(roots[r])) continue;
+                                            for (unsigned off = 0; off <= 0x400; off += 4) {
+                                                if (read_u32(pid, roots[r] + off) == key) fprintf(stderr, " on %s r%d +%x", tabs[t].name, r, off);
+                                            }
+                                            for (unsigned off = 0; off <= 0x200; off += 8) {
+                                                unsigned long child = read_u64(pid, roots[r] + off);
+                                                if (!heap_ptr(child) || in_image(image, child)) continue;
+                                                for (unsigned o2 = 0; o2 <= 0x200; o2 += 4) {
+                                                    if (read_u32(pid, child + o2) == key) fprintf(stderr, " on2 %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!is_view) {
+                                for (unsigned back = 0; back <= 0x180; back += 8) {
+                                    unsigned long vt = read_u64(pid, at - back);
+                                    if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                                    fprintf(stderr, " obj-%x", back);
+                                    fprintf(stderr, " ints");
+                                    for (unsigned off = 0; off <= 0x80; off += 4) {
+                                        uint32_t v = read_u32(pid, at - back + off);
+                                        if (v < 14) fprintf(stderr, " %x:%u", off, v);
+                                    }
+                                    unsigned long obj = at - back;
+                                    for (unsigned off = 0; off <= 0x200; off += 8) {
+                                        unsigned long p = read_u64(pid, obj + off);
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                            if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                        }
+                                        if (!heap_ptr(p) || in_image(image, p)) continue;
+                                        char nm[96];
+                                        if (!read_wstring(pid, p, nm, sizeof(nm)) && !read_wstring(pid, obj + off, nm, sizeof(nm))) continue;
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                                        }
+                                    }
+                                    char self[96];
+                                    if (read_wstring(pid, obj, self, sizeof(self))) fprintf(stderr, " self");
+                                    unsigned long queue[96];
+                                    int depth[96];
+                                    unsigned long seenq[96];
+                                    int qh = 0, qt = 0, ns = 0;
+                                    queue[qt] = obj;
+                                    depth[qt++] = 0;
+                                    while (qh < qt && ns < 80) {
+                                        unsigned long cur = queue[qh];
+                                        int d = depth[qh++];
+                                        int already = 0;
+                                        for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                                        if (already) continue;
+                                        seenq[ns++] = cur;
+                                        for (int t = 0; t < index_count; t++) {
+                                            unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                                            if (cur == tabs[t].inv || cur == tabs[t].record || (widget && cur == widget)) fprintf(stderr, " reach %s", tabs[t].name);
+                                        }
+                                        char nm[96];
+                                        if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " named %s", tabs[t].name);
+                                        }
+                                        if (d >= 4) continue;
+                                        for (unsigned off = 0; off <= 0x100; off += 8) {
+                                            unsigned long next = read_u64(pid, cur + off);
+                                            if (!heap_ptr(next) || in_image(image, next) || qt >= 96) continue;
+                                            unsigned long nvt = read_u64(pid, next);
+                                            if (nvt < image || nvt >= image + IMAGE_SIZE) continue;
+                                            queue[qt] = next;
+                                            depth[qt++] = d + 1;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            for (int d = -0x200; d <= 0x200; d += 8) {
+                                unsigned long p = read_u64(pid, at + d);
+                                if (p == view) fprintf(stderr, " v@%d", d);
+                                for (int t = 0; t < index_count; t++) {
+                                    if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s@%d", tabs[t].name, d);
+                                    if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s@%d", tabs[t].name, d);
+                                    unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                                    if (widget && p == widget) fprintf(stderr, " wid %s@%d", tabs[t].name, d);
+                                }
+                                if (!heap_ptr(p) || in_image(image, p)) continue;
+                                char nm[96];
+                                if (read_wstring(pid, p, nm, sizeof(nm))) {
+                                    for (int t = 0; t < index_count; t++) {
+                                        if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s@%d", tabs[t].name, d);
+                                    }
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                            vh++;
+                        }
+                    }
+                }
+                if (vf) fclose(vf);
+                free(vb);
+                fprintf(stderr, "holds %d\n", vh);
+            }
+            for (unsigned off = 0; off <= 0x300; off += 8) {
+                unsigned long child = read_u64(pid, view + off);
+                if (!heap_ptr(child) || in_image(image, child)) continue;
+                unsigned long vt = read_u64(pid, child);
+                if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                    if (read_u64(pid, child + o2) == view) fprintf(stderr, "back +%x +%x\n", off, o2);
+                }
+            }
+        }
+        for (int w = 0; w < nwrap; w++) {
+            for (int t = 0; t < index_count; t++) {
+                unsigned long roots[3] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0};
+                for (int r = 0; r < 3; r++) {
+                    if (!heap_ptr(roots[r])) continue;
+                    for (unsigned off = 0; off <= 0x400; off += 8) {
+                        unsigned long v = read_u64(pid, roots[r] + off);
+                        if (v == wrap_addr[w]) fprintf(stderr, "wrapown %s page %d r%d +%x\n", tabs[t].name, wrap_page[w], r, off);
+                        if (!heap_ptr(v) || in_image(image, v)) continue;
+                        for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                            if (read_u64(pid, v + o2) == wrap_addr[w]) fprintf(stderr, "wrapown2 %s page %d r%d +%x +%x\n", tabs[t].name, wrap_page[w], r, off, o2);
+                        }
+                    }
+                }
+            }
+        }
+            fprintf(stderr, "wraps %d\n", nwrap);
+        {
+            FILE *af = fopen(path, "r");
+            unsigned char *ab = malloc(1 << 20);
+            char al[1024];
+            int ah = 0;
+            while (af && ab && ah < 16 && fgets(al, sizeof(al), af)) {
+                if (strstr(al, "/") || strstr(al, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(al, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && ah < 16; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, ab, want)) continue;
+                    for (size_t i = 0; i + 8 <= want && ah < 16; i += 8) {
+                        unsigned long value = 0;
+                        memcpy(&value, ab + i, 8);
+                        int which = -1;
+                        for (int s = 0; s < seen_count; s++) if (seen_containers[s] == value) which = s;
+                        if (which < 0) continue;
+                        unsigned long at = a + off + i;
+                        int neighbors = 0;
+                        for (int d = -13; d <= 13; d++) {
+                            if (d == 0) continue;
+                            unsigned long p = read_u64(pid, at + d * 8);
+                            for (int s = 0; s < seen_count; s++) if (seen_containers[s] == p) neighbors++;
+                        }
+                        if (neighbors < 1) continue;
+                        fprintf(stderr, "array s%d neighbors %d", which, neighbors);
+                        for (int d = -13; d <= 13; d++) {
+                            unsigned long p = read_u64(pid, at + d * 8);
+                            for (int s = 0; s < seen_count; s++) if (seen_containers[s] == p) fprintf(stderr, " [%d]=s%d", d, s);
+                        }
+                        fprintf(stderr, "\n");
+                        ah++;
+                    }
+                }
+            }
+            if (af) fclose(af);
+            free(ab);
+            fprintf(stderr, "arrays %d\n", ah);
+            {
+                FILE *cf = fopen(path, "r");
+                unsigned char *cb = malloc(1 << 20);
+                char cl[1024];
+                int ch = 0;
+                while (cf && cb && ch < 8 && fgets(cl, sizeof(cl), cf)) {
+                    if (strstr(cl, "/") || strstr(cl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(cl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && ch < 8; off += (1 << 20) - 8) {
+                        size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, cb, want)) continue;
+                        for (size_t i = 0; i + 8 <= want && ch < 8; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, cb + i, 8);
+                            int which = -1;
+                            for (int s = 0; s < seen_count; s++) {
+                                if (seen_containers[s] == value && read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11) which = s;
+                            }
+                            if (which < 0) continue;
+                            unsigned long at = a + off + i;
+                            unsigned long next = read_u64(pid, at + 8);
+                            if (!heap_ptr(next)) continue;
+                            uint32_t entry_id = read_u32(pid, at + 0x10);
+                            if (entry_id > 10000) continue;
+                            unsigned long neighbor = read_u64(pid, at + 0x18);
+                            if (neighbor != 0 && !heap_ptr(neighbor)) continue;
+                            fprintf(stderr, "entry s%d kind %u id %u", which, read_u32(pid, seen_containers[which] + 0x1e8), read_u32(pid, at + 0x10));
+                            unsigned long start = at;
+                            for (int step = 0; step < 20; step++) {
+                                unsigned long prev = read_u64(pid, start - 0x18);
+                                int prev_page = 0;
+                                for (int s = 0; s < seen_count; s++) if (seen_containers[s] == prev) prev_page = 1;
+                                if (!prev_page && prev != 0 && !heap_ptr(prev)) break;
+                                if (!prev_page && prev == 0) break;
+                                start -= 0x18;
+                            }
+                            int index = (int)((at - start) / 0x18);
+                            fprintf(stderr, " idx %d", index);
+                            for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                                unsigned long v = read_u64(pid, next + o2);
+                                for (int t = 0; t < index_count; t++) {
+                                    if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                    if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                }
+                                char nm[96];
+                                if (read_wstring(pid, next + o2, nm, sizeof(nm))) {
+                                    for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                            fprintf(stderr, "around s%d", which);
+                            for (int d = -2; d <= 6; d++) {
+                                unsigned long p = read_u64(pid, at + d * 0x18);
+                                uint32_t id = read_u32(pid, at + d * 0x18 + 0x10);
+                                int page = -1;
+                                for (int s = 0; s < seen_count; s++) if (seen_containers[s] == p) page = s;
+                                fprintf(stderr, " %d:%s/%u", d, page >= 0 ? "page" : (p == 0 ? "0" : (heap_ptr(p) ? "p" : "x")), id);
+                            }
+                            fprintf(stderr, "\n");
+                            if (heap_ptr(next)) {
+                                fprintf(stderr, "nextsmall");
+                                for (unsigned off = 0; off <= 0x80; off += 4) {
+                                    uint32_t v = read_u32(pid, next + off);
+                                    if (v < 14) fprintf(stderr, " %x:%u", off, v);
+                                }
+                                fprintf(stderr, "\n");
+                            }
+                            ch++;
+                        }
+                    }
+                }
+                if (cf) fclose(cf);
+                free(cb);
+                fprintf(stderr, "entriesfound %d\n", ch);
+                {
+                    FILE *df = fopen(path, "r");
+                    unsigned char *db = malloc(1 << 20);
+                    char dl[1024];
+                    int dh = 0;
+                    while (df && db && dh < 12 && fgets(dl, sizeof(dl), df)) {
+                        if (strstr(dl, "/") || strstr(dl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(dl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && dh < 12; off += (1 << 20) - 8) {
+                            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, db, want)) continue;
+                            for (size_t i = 0; i + 8 <= want && dh < 12; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, db + i, 8);
+                                int which = -1;
+                                for (int s = 0; s < seen_count; s++) {
+                                    if (seen_containers[s] == value && read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11) which = s;
+                                }
+                                if (which < 0) continue;
+                                unsigned long at = a + off + i;
+                                unsigned long nextp = read_u64(pid, at + 0x18);
+                                unsigned long prevp = read_u64(pid, at - 0x18);
+                                int linked = 0;
+                                for (int s = 0; s < seen_count; s++) {
+                                    if (read_u32(pid, seen_containers[s] + GRID_H_OFF) < 11) continue;
+                                    if (nextp == seen_containers[s] || prevp == seen_containers[s]) linked = 1;
+                                }
+                                if (!linked) continue;
+                                fprintf(stderr, "list s%d kind %u id %u", which, read_u32(pid, seen_containers[which] + 0x1e8), read_u32(pid, at + 0x10));
+                                unsigned long second = read_u64(pid, at + 8);
+                                if (heap_ptr(second)) {
+                                    for (unsigned o2 = 0; o2 <= 0x100; o2 += 8) {
+                                        unsigned long v = read_u64(pid, second + o2);
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                            if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                        }
+                                        char nm[96];
+                                        if (read_wstring(pid, second + o2, nm, sizeof(nm))) {
+                                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                                        }
+                                    }
+                                }
+                                fprintf(stderr, "\n");
+                                dh++;
+                            }
+                        }
+                    }
+                    if (df) fclose(df);
+                    free(db);
+                    fprintf(stderr, "lists %d\n", dh);
+                    {
+                        FILE *ef = fopen(path, "r");
+                        unsigned char *eb = malloc(1 << 20);
+                        char el[1024];
+                        int eh = 0;
+                        while (ef && eb && eh < 16 && fgets(el, sizeof(el), ef)) {
+                            if (strstr(el, "/") || strstr(el, "[")) continue;
+                            unsigned long a = 0, baddr = 0;
+                            char perms[8];
+                            if (sscanf(el, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                            unsigned long size = baddr - a;
+                            if (size < 0x10000 || size > 0x40000000UL) continue;
+                            for (unsigned long off = 0; off < size && eh < 16; off += (1 << 20) - 8) {
+                                size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                if (!read_mem(pid, a + off, eb, want)) continue;
+                                for (size_t i = 0; i + 8 <= want && eh < 16; i += 8) {
+                                    unsigned long value = 0;
+                                    memcpy(&value, eb + i, 8);
+                                    int which = -1;
+                                    for (int s = 0; s < seen_count; s++) {
+                                        if (seen_containers[s] == value && read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11) which = s;
+                                    }
+                                    if (which < 0) continue;
+                                    unsigned long at = a + off + i;
+                                    unsigned long second = read_u64(pid, at + 8);
+                                    uint32_t id = read_u32(pid, at + 0x10);
+                                    unsigned long nextp = read_u64(pid, at + 0x18);
+                                    if (!heap_ptr(second) || id > 1000) continue;
+                                    int next_ok = nextp == 0 || heap_ptr(nextp);
+                                    if (!next_ok) continue;
+                                    fprintf(stderr, "slot s%d kind %u id %u next %s", which, read_u32(pid, seen_containers[which] + 0x1e8), id, nextp == 0 ? "0" : "p");
+                                    for (int s = 0; s < seen_count; s++) if (nextp == seen_containers[s]) fprintf(stderr, " nextpage s%d", s);
+                                    if (heap_ptr(second)) {
+                                        for (unsigned o2 = 0; o2 <= 0xC0; o2 += 8) {
+                                            unsigned long v = read_u64(pid, second + o2);
+                                            for (int t = 0; t < index_count; t++) {
+                                                if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                                if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                            }
+                                            char nm[96];
+                                            if (read_wstring(pid, second + o2, nm, sizeof(nm))) {
+                                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                                            }
+                                        }
+                                    }
+                                    fprintf(stderr, "\n");
+                                    eh++;
+                                }
+                            }
+                        }
+                        if (ef) fclose(ef);
+                        free(eb);
+                        fprintf(stderr, "slotsfound %d\n", eh);
+                    }
+                }
+            }
+            if (ah > 0) {
+                /* Re-find the first array hit and print slot kinds. */
+                FILE *bf = fopen(path, "r");
+                unsigned char *bb = malloc(1 << 20);
+                char bl[1024];
+                int found_array = 0;
+                while (bf && bb && !found_array && fgets(bl, sizeof(bl), bf)) {
+                    if (strstr(bl, "/") || strstr(bl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(bl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && !found_array; off += (1 << 20) - 8) {
+                        size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, bb, want)) continue;
+                        for (size_t i = 0; i + 8 <= want && !found_array; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, bb + i, 8);
+                            int which = -1;
+                            for (int s = 0; s < seen_count; s++) if (seen_containers[s] == value) which = s;
+                            if (which < 0) continue;
+                            if (read_u32(pid, seen_containers[which] + GRID_H_OFF) < 11) continue;
+                            unsigned long at = a + off + i;
+                            int neighbors = 0;
+                            for (int d = -13; d <= 13; d++) {
+                                if (d == 0) continue;
+                                unsigned long p = read_u64(pid, at + d * 8);
+                                for (int s = 0; s < seen_count; s++) {
+                                    if (seen_containers[s] == p && read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11) neighbors++;
+                                }
+                            }
+                            if (neighbors < 1) continue;
+                            unsigned long start = at;
+                            for (int step = 0; step < 32; step++) {
+                                unsigned long prev = read_u64(pid, start - 8);
+                                if (prev != 0 && !heap_ptr(prev)) break;
+                                start -= 8;
+                            }
+                            fprintf(stderr, "entryq");
+                            for (int d = 0; d < 4; d++) {
+                                unsigned long q = read_u64(pid, start + d * 0x18 + 8);
+                                unsigned long p = read_u64(pid, start + d * 0x18);
+                                if (!heap_ptr(q)) continue;
+                                fprintf(stderr, " %d", d);
+                                for (unsigned off = 0; off <= 0xC0; off += 8) {
+                                    if (read_u64(pid, q + off) == p) fprintf(stderr, " holds+%x", off);
+                                }
+                                uint32_t gw = read_u32(pid, q + GRID_W_OFF);
+                                uint32_t gh = read_u32(pid, q + GRID_H_OFF);
+                                if (gw < 64 && gh < 64) fprintf(stderr, " grid %ux%u", gw, gh);
+                            }
+                            fprintf(stderr, "\n");
+                            fprintf(stderr, "entrylink");
+                            for (int d = 0; d < 8; d++) {
+                                unsigned long q = read_u64(pid, start + d * 0x18 + 8);
+                                unsigned long p = read_u64(pid, start + d * 0x18);
+                                if (!heap_ptr(q) && !heap_ptr(p)) continue;
+                                fprintf(stderr, " %d", d);
+                                for (int t = 0; t < index_count; t++) {
+                                    if (tabs[t].inv && (q == tabs[t].inv || p == tabs[t].inv)) fprintf(stderr, " inv %s", tabs[t].name);
+                                    if (tabs[t].record && (q == tabs[t].record || p == tabs[t].record)) fprintf(stderr, " rec %s", tabs[t].name);
+                                    unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                                    if (button && (q == button || p == button)) fprintf(stderr, " btn %s", tabs[t].name);
+                                }
+                                for (int w = 0; w < nwrap; w++) if (q == wrap_addr[w] || p == wrap_addr[w]) fprintf(stderr, " wrap%d", wrap_page[w]);
+                                if (heap_ptr(q)) {
+                                    for (unsigned off = 0; off <= 0x80; off += 8) {
+                                        unsigned long v = read_u64(pid, q + off);
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, " qinv %s", tabs[t].name);
+                                            if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " qrec %s", tabs[t].name);
+                                        }
+                                        char nm[96];
+                                        if (read_wstring(pid, q + off, nm, sizeof(nm))) {
+                                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " qname %s", tabs[t].name);
+                                        }
+                                    }
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                            fprintf(stderr, "entryid");
+                            for (int d = 0; d < 8; d++) {
+                                uint32_t id = read_u32(pid, start + d * 0x18 + 0x10);
+                                if (id == 0 || id > 100000) continue;
+                                for (int t = 0; t < index_count; t++) {
+                                    unsigned long roots[3] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0};
+                                    for (int r = 0; r < 3; r++) {
+                                        if (!heap_ptr(roots[r])) continue;
+                                        for (unsigned off = 0; off <= 0x200; off += 4) {
+                                            if (read_u32(pid, roots[r] + off) == id) fprintf(stderr, " %u %s r%d +%x", id, tabs[t].name, r, off);
+                                        }
+                                    }
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                            fprintf(stderr, "entries");
+                            for (int d = 0; d < 16; d++) {
+                                unsigned long p = read_u64(pid, start + d * 0x18);
+                                unsigned long q = read_u64(pid, start + d * 0x18 + 8);
+                                uint32_t third = read_u32(pid, start + d * 0x18 + 0x10);
+                                int page = -1;
+                                for (int s = 0; s < seen_count; s++) if (seen_containers[s] == p) page = s;
+                                fprintf(stderr, " %d:%s/%s/%u", d, page >= 0 ? "page" : (p == 0 ? "0" : (heap_ptr(p) ? "p" : "x")), q == 0 ? "0" : (heap_ptr(q) ? "p" : "x"), third);
+                                if (page >= 0) fprintf(stderr, "s%d", page);
+                            }
+                            fprintf(stderr, "\n");
+                            fprintf(stderr, "slots");
+                            for (int d = 0; d < 20; d++) {
+                                unsigned long p = read_u64(pid, start + d * 8);
+                                int page = -1;
+                                for (int s = 0; s < seen_count; s++) if (seen_containers[s] == p) page = s;
+                                if (page >= 0) fprintf(stderr, " %d:s%d", d, page);
+                                else if (p == 0) fprintf(stderr, " %d:0", d);
+                                else if (heap_ptr(p)) fprintf(stderr, " %d:p", d);
+                                else fprintf(stderr, " %d:x", d);
+                            }
+                            fprintf(stderr, "\n");
+                            found_array = 1;
+                        }
+                    }
+                }
+                if (bf) fclose(bf);
+                free(bb);
+            }
+        }
+        {
+            if (0) {
+            int copies[MAX_TABS];
+            memset(copies, 0, sizeof(copies));
+            FILE *nf = fopen(path, "r");
+            unsigned char *nb = malloc(1 << 20);
+            char nl[1024];
+            while (nf && nb && fgets(nl, sizeof(nl), nf)) {
+                if (strstr(nl, "/") || strstr(nl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(nl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, nb, want)) continue;
+                    for (int t = 0; t < index_count; t++) {
+                        size_t len = strlen(tabs[t].name);
+                        if (len < 4 || len > 24) continue;
+                        unsigned char pat[52];
+                        for (size_t c = 0; c < len; c++) {
+                            pat[c * 2] = (unsigned char)tabs[t].name[c];
+                            pat[c * 2 + 1] = 0;
+                        }
+                        unsigned char *p = nb;
+                        size_t left = want;
+                        while (left >= len * 2 && (p = memmem(p, left, pat, len * 2)) != NULL) {
+                            size_t i = (size_t)(p - nb);
+                            unsigned long at = a + off + i;
+                            int in_sidebar = tabs[0].record && at + 0x40 >= tabs[0].record && at <= tabs[0].record + (unsigned long)index_count * SIDEBAR_STRIDE + 0x40;
+                            if (!in_sidebar) copies[t]++;
+                            p += 2;
+                            left = want - (size_t)(p - nb);
+                        }
+                    }
+                }
+            }
+            if (nf) fclose(nf);
+            free(nb);
+            for (int t = 0; t < index_count; t++) fprintf(stderr, "copies %s %d\n", tabs[t].name, copies[t]);
+            FILE *lf = fopen(path, "r");
+            unsigned char *lb = malloc(1 << 20);
+            char ll[1024];
+            int lh = 0;
+            while (lf && lb && lh < 12 && fgets(ll, sizeof(ll), lf)) {
+                if (strstr(ll, "/") || strstr(ll, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(ll, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && lh < 12; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, lb, want)) continue;
+                    for (int t = 0; t < index_count && lh < 12; t++) {
+                        size_t len = strlen(tabs[t].name);
+                        if (len < 8 || len > 24) continue;
+                        unsigned char pat[52];
+                        for (size_t c = 0; c < len; c++) {
+                            pat[c * 2] = (unsigned char)tabs[t].name[c];
+                            pat[c * 2 + 1] = 0;
+                        }
+                        unsigned char *p = lb;
+                        size_t left = want;
+                        while (left >= len * 2 && lh < 12 && (p = memmem(p, left, pat, len * 2)) != NULL) {
+                            size_t i = (size_t)(p - lb);
+                            unsigned long at = a + off + i;
+                            int in_sidebar = tabs[0].record && at + 0x40 >= tabs[0].record && at <= tabs[0].record + (unsigned long)index_count * SIDEBAR_STRIDE + 0x40;
+                            if (!in_sidebar) {
+                                for (int d = -0x800; d <= 0x800; d += 8) {
+                                    unsigned long v = read_u64(pid, at + d);
+                                    for (int s = 0; s < seen_count; s++) {
+                                        if (v == seen_containers[s] || v == seen_view_at[s]) {
+                                            fprintf(stderr, "nearname %s s%d d%d\n", tabs[t].name, s, d);
+                                            lh++;
+                                        }
+                                    }
+                                }
+                            }
+                            p += 2;
+                            left = want - (size_t)(p - lb);
+                        }
+                    }
+                }
+            }
+            if (lf) fclose(lf);
+            free(lb);
+            fprintf(stderr, "nearnames %d\n", lh);
+            }
+        }
+            for (int w = 0; w < nwrap; w++) {
+                uint32_t key = read_u32(pid, wrap_addr[w] + 0x50);
+                for (int t = 0; t < index_count; t++) {
+                    unsigned long roots[4] = {
+                        tabs[t].record,
+                        tabs[t].inv,
+                        tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0,
+                        tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0
+                    };
+                    for (int r = 0; r < 4; r++) {
+                        if (!heap_ptr(roots[r])) continue;
+                        for (unsigned off = 0; off <= 0x300; off += 2) {
+                            uint16_t v = 0;
+                            unsigned char raw[2];
+                            if (!read_mem(pid, roots[r] + off, raw, 2)) break;
+                            memcpy(&v, raw, 2);
+                            if (v == key) fprintf(stderr, "u16 %s key %u r%d +%x\n", tabs[t].name, key, r, off);
+                        }
+                    }
+                }
+            }
+            for (int w = 0; w < nwrap; w++) {
+                unsigned long queue[64];
+                int depthq[64];
+                unsigned long seenq[64];
+                int qh = 0, qt = 0, ns = 0;
+                queue[qt] = wrap_addr[w];
+                depthq[qt++] = 0;
+                fprintf(stderr, "wrapwalk %d", wrap_page[w]);
+                while (qh < qt && ns < 48) {
+                    unsigned long cur = queue[qh];
+                    int d = depthq[qh++];
+                    int already = 0;
+                    for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                    if (already) continue;
+                    seenq[ns++] = cur;
+                    for (int t = 0; t < index_count; t++) {
+                        if (cur == tabs[t].record || (tabs[t].inv && cur == tabs[t].inv)) fprintf(stderr, " hit %s", tabs[t].name);
+                    }
+                    char nm[96];
+                    if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                    }
+                    if (d >= 3) continue;
+                    for (unsigned off = 0; off <= 0xC0; off += 8) {
+                        unsigned long next = read_u64(pid, cur + off);
+                        if (!heap_ptr(next) || in_image(image, next) || qt >= 64) continue;
+                        queue[qt] = next;
+                        depthq[qt++] = d + 1;
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+        if (nwrap > 0) {
+            uint32_t keys[8];
+            int nkeys = 0;
+            for (int w = 0; w < nwrap && nkeys < 8; w++) {
+                uint32_t key = read_u32(pid, wrap_addr[w] + 0x50);
+                keys[nkeys++] = key;
+                fprintf(stderr, "wrapkey %d %u\n", wrap_page[w], key);
+            }
+            FILE *kf = fopen(path, "r");
+            unsigned char *kb = malloc(1 << 20);
+            char kl[1024];
+            int kh = 0;
+            while (kf && kb && kh < 20 && fgets(kl, sizeof(kl), kf)) {
+                if (strstr(kl, "/") || strstr(kl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(kl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && kh < 20; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, kb, want)) continue;
+                    for (int t = 0; t < index_count && kh < 20; t++) {
+                        size_t len = strlen(tabs[t].name);
+                        if (len < 3 || len > 24) continue;
+                        unsigned char pat[52];
+                        for (size_t c = 0; c < len; c++) {
+                            pat[c * 2] = (unsigned char)tabs[t].name[c];
+                            pat[c * 2 + 1] = 0;
+                        }
+                        unsigned char *p = kb;
+                        size_t left = want;
+                        while (left >= len * 2 && (p = memmem(p, left, pat, len * 2)) != NULL) {
+                            size_t i = (size_t)(p - kb);
+                            unsigned long at = a + off + i;
+                            int in_sidebar = tabs[0].record && at + 0x40 >= tabs[0].record && at <= tabs[0].record + (unsigned long)index_count * SIDEBAR_STRIDE;
+                            if (!in_sidebar) {
+                                for (int d = -0x200; d <= 0x200; d += 4) {
+                                    uint32_t v = read_u32(pid, at + d);
+                                    for (int k = 0; k < nkeys; k++) {
+                                        if (v == keys[k]) {
+                                            fprintf(stderr, "keyname %s %u d%d\n", tabs[t].name, v, d);
+                                            kh++;
+                                        }
+                                    }
+                                }
+                            }
+                            p += 2;
+                            left = want - (size_t)(p - kb);
+                        }
+                    }
+                }
+            }
+            if (kf) fclose(kf);
+            free(kb);
+            fprintf(stderr, "keynames %d\n", kh);
+        }
+        {
+            unsigned char mem[16][0x180];
+            int have = 0;
+            memset(mem, 0, sizeof(mem));
+            for (int t = 0; t < index_count && t < 16; t++) {
+                if (heap_ptr(tabs[t].inv) && read_mem(pid, tabs[t].inv, mem[t], 0x180)) have++;
+            }
+            if (have >= 8) {
+                for (unsigned off = 0; off < 0x180; off++) {
+                    int ones = 0, zeros = 0, who = -1;
+                    for (int t = 0; t < index_count && t < 16; t++) {
+                        if (!heap_ptr(tabs[t].inv)) continue;
+                        if (mem[t][off] == 1) { ones++; who = t; }
+                        if (mem[t][off] == 0) zeros++;
+                    }
+                    if (ones == 1 && zeros >= have - 2) fprintf(stderr, "invflag %s +%02x\n", tabs[who].name, off);
+                }
+            }
+        }
+        {
+            unsigned char mem[16][0x100];
+            int have = 0;
+            memset(mem, 0, sizeof(mem));
+            for (int t = 0; t < index_count && t < 16; t++) {
+                unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                if (heap_ptr(button) && read_mem(pid, button, mem[t], 0x100)) have++;
+            }
+            if (have >= 8) {
+                for (unsigned off = 0; off < 0x100; off++) {
+                    int best = 0;
+                    unsigned char mode = 0;
+                    for (int t = 0; t < index_count && t < 16; t++) {
+                        int n = 0;
+                        for (int u = 0; u < index_count && u < 16; u++) if (mem[u][off] == mem[t][off]) n++;
+                        if (n > best) { best = n; mode = mem[t][off]; }
+                    }
+                    if (best >= have - 1) {
+                        for (int t = 0; t < index_count && t < 16; t++) {
+                            if (mem[t][off] != mode) fprintf(stderr, "btndiff %s +%02x %u vs %u\n", tabs[t].name, off, mem[t][off], mode);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            unsigned long widgets[MAX_TABS];
+            for (int t = 0; t < index_count; t++) widgets[t] = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+            FILE *wf = fopen(path, "r");
+            unsigned char *wb = malloc(1 << 20);
+            char wl[1024];
+            int wh = 0;
+            while (wf && wb && wh < 20 && fgets(wl, sizeof(wl), wf)) {
+                if (strstr(wl, "/") || strstr(wl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(wl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && wh < 20; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, wb, want)) continue;
+                    for (size_t i = 0; i + 8 <= want && wh < 20; i += 8) {
+                        unsigned long value = 0;
+                        memcpy(&value, wb + i, 8);
+                        int which = -1;
+                        for (int t = 0; t < index_count; t++) if (widgets[t] && value == widgets[t]) which = t;
+                        if (which < 0) continue;
+                        unsigned long at = a + off + i;
+                        if (tabs[which].record && at >= tabs[which].record && at < tabs[which].record + 0xB0) continue;
+                        fprintf(stderr, "widhold %s", tabs[which].name);
+                        int nearby = 0;
+                        for (int d = -0x80; d <= 0x80; d += 8) {
+                            unsigned long p = read_u64(pid, at + d);
+                            for (int t = 0; t < index_count; t++) if (widgets[t] && p == widgets[t]) nearby++;
+                            for (int s = 0; s < seen_count; s++) {
+                                if (p == seen_containers[s] || p == seen_view_at[s]) fprintf(stderr, " page s%d", s);
+                            }
+                        }
+                        fprintf(stderr, " near %d", nearby);
+                        for (int d = -0x20; d <= 0x20; d += 4) {
+                            uint32_t v = read_u32(pid, at + d);
+                            if (v < 14) fprintf(stderr, " %+d:%u", d, v);
+                        }
+                        fprintf(stderr, "\n");
+                        wh++;
+                    }
+                }
+            }
+            if (wf) fclose(wf);
+            free(wb);
+            fprintf(stderr, "widholds %d\n", wh);
+        }
+        if (seen_count > 0) {
+            unsigned long want_view = 0;
+            unsigned long want_box = 0;
+            for (int s = 0; s < seen_count; s++) {
+                if (read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 11) {
+                    want_view = seen_view_at[s];
+                    want_box = seen_containers[s];
+                    break;
+                }
+            }
+            FILE *tf = fopen(path, "r");
+            unsigned char *tb = malloc(1 << 20);
+            char tl[1024];
+            int th = 0;
+            while (tf && tb && want_view && th < 16 && fgets(tl, sizeof(tl), tf)) {
+                if (!strstr(tl, "[stack]")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(tl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                unsigned long size = baddr - a;
+                if (size > (1 << 20)) size = 1 << 20;
+                if (!read_mem(pid, baddr - size, tb, (size_t)size) && !read_mem(pid, a, tb, (size_t)size)) continue;
+                unsigned long base = baddr - size;
+                for (size_t i = 0; i + 8 <= size && th < 16; i += 8) {
+                    unsigned long value = 0;
+                    memcpy(&value, tb + i, 8);
+                    if (value != want_view && value != want_box) continue;
+                    fprintf(stderr, "stack %s", value == want_view ? "view" : "box");
+                    for (int d = -0x40; d <= 0x40; d += 8) {
+                        long at = (long)i + d;
+                        if (at < 0 || at + 8 > (long)size) continue;
+                        unsigned long p = 0;
+                        memcpy(&p, tb + at, 8);
+                        for (int t = 0; t < index_count; t++) {
+                            if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                            if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                            unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                            if (widget && p == widget) fprintf(stderr, " wid %s", tabs[t].name);
+                        }
+                        if (p < 14) fprintf(stderr, " i%d:%lu", d, p);
+                    }
+                    fprintf(stderr, "\n");
+                    th++;
+                }
+                (void)base;
+            }
+            if (tf) fclose(tf);
+            free(tb);
+            fprintf(stderr, "stacks %d\n", th);
+        }
+        {
+            unsigned long name_at[MAX_TABS];
+            for (int t = 0; t < index_count; t++) {
+                unsigned long first = read_u64(pid, tabs[t].record);
+                name_at[t] = heap_ptr(first) ? first : tabs[t].record;
+            }
+            FILE *sf = fopen(path, "r");
+            unsigned char *sb = malloc(1 << 20);
+            char sl[1024];
+            int sh = 0;
+            while (sf && sb && sh < 40 && fgets(sl, sizeof(sl), sf)) {
+                if (strstr(sl, "/") || strstr(sl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(sl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && sh < 40; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, sb, want)) continue;
+                    for (size_t i = 0; i + 8 <= want && sh < 40; i += 8) {
+                        unsigned long value = 0;
+                        memcpy(&value, sb + i, 8);
+                        int which = -1;
+                        for (int t = 0; t < index_count; t++) if (name_at[t] == value) which = t;
+                        if (which < 0) continue;
+                        unsigned long at = a + off + i;
+                        if (tabs[which].record && at >= tabs[which].record && at < tabs[which].record + 0xB0) continue;
+                        int linked = 0;
+                        for (int d = -0x100; d <= 0x200; d += 8) {
+                            unsigned long p = read_u64(pid, at + d);
+                            for (int s = 0; s < seen_count; s++) {
+                                if (p == seen_containers[s] || p == seen_view_at[s]) {
+                                    fprintf(stderr, "namelink %s s%d d%d\n", tabs[which].name, s, d);
+                                    linked = 1;
+                                }
+                            }
+                        }
+                        if (!linked && sh < 8) fprintf(stderr, "nameptr %s\n", tabs[which].name);
+                        sh++;
+                    }
+                }
+            }
+            if (sf) fclose(sf);
+            free(sb);
+            fprintf(stderr, "nameptrs %d\n", sh);
+        }
+        if (nwrap > 0) {
+            FILE *wf = fopen(path, "r");
+            unsigned char *wb = malloc(1 << 20);
+            char wl[1024];
+            int wh = 0;
+            while (wf && wb && wh < 24 && fgets(wl, sizeof(wl), wf)) {
+                if (strstr(wl, "/") || strstr(wl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(wl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && wh < 24; off += (1 << 20) - 8) {
+                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, wb, want)) continue;
+                    for (size_t i = 0; i + 8 <= want && wh < 24; i += 8) {
+                        unsigned long value = 0;
+                        memcpy(&value, wb + i, 8);
+                        int which = -1;
+                        for (int w = 0; w < nwrap; w++) if (wrap_addr[w] == value) which = w;
+                        if (which < 0) continue;
+                        unsigned long at = a + off + i;
+                        if (at >= wrap_addr[which] && at < wrap_addr[which] + 0xC0) continue;
+                        fprintf(stderr, "wraphold page %d", wrap_page[which]);
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                            if (tabs[t].record && at >= tabs[t].record && at < tabs[t].record + 0xB0) fprintf(stderr, " inrec %s", tabs[t].name);
+                            if (tabs[t].inv && at >= tabs[t].inv && at < tabs[t].inv + 0x800) fprintf(stderr, " ininv %s", tabs[t].name);
+                            if (widget && at >= widget && at < widget + 0x400) fprintf(stderr, " inwid %s", tabs[t].name);
+                        }
+                        for (int d = -0x80; d <= 0x80; d += 8) {
+                            unsigned long p = read_u64(pid, at + d);
+                            for (int t = 0; t < index_count; t++) {
+                                if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                            }
+                            if (!heap_ptr(p) || in_image(image, p)) continue;
+                            char nm[96];
+                            if (read_wstring(pid, p, nm, sizeof(nm))) {
+                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                        wh++;
+                    }
+                }
+            }
+            if (wf) fclose(wf);
+            free(wb);
+            fprintf(stderr, "wrapholds %d\n", wh);
+        }
+    }
+    if (0 && target && index_count >= 8) {
+        unsigned long widgets[MAX_TABS];
+        for (int i = 0; i < index_count; i++) widgets[i] = heap_ptr(tabs[i].record) ? read_u64(pid, tabs[i].record + 0x20) : 0;
+        FILE *hf = fopen(path, "r");
+        unsigned char *hb = malloc(1 << 20);
+        int hits = 0;
+        char hl[1024];
+        while (hf && hb && hits < 16 && fgets(hl, sizeof(hl), hf)) {
+            if (strstr(hl, "/") || strstr(hl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size && hits < 16; off += (1 << 20) - 8) {
+                size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, hb, want)) continue;
+                for (size_t i = 0; i + 8 <= want && hits < 16; i += 8) {
+                    unsigned long value = 0;
+                    memcpy(&value, hb + i, 8);
+                    if (value != target && value != target_view) continue;
+                    unsigned long at = a + off + i;
+                    if (at >= target && at < target + 0x200) continue;
+                    if (at >= target_view && at < target_view + 0x200) continue;
+                    int found = 0;
+                    for (int d = -0x100; d <= 0x100; d += 8) {
+                        unsigned long v = read_u64(pid, at + (long)d);
+                        for (int t = 0; t < index_count; t++) {
+                            if ((tabs[t].record && v == tabs[t].record) || (tabs[t].inv && v == tabs[t].inv) || (widgets[t] && v == widgets[t])) {
+                                fprintf(stderr, "holder %s %s\n", value == target ? "box" : "view", tabs[t].name);
+                                found = 1;
+                            }
+                        }
+                        if (!heap_ptr(v) || in_image(image, v)) continue;
+                        char nm[96];
+                        if (read_wstring(pid, v, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) {
+                                if (strcmp(nm, tabs[t].name) == 0) {
+                                    fprintf(stderr, "holder name %s\n", tabs[t].name);
+                                    found = 1;
+                                }
+                            }
+                        }
+                        for (unsigned off = 0; off <= 0x80; off += 8) {
+                            unsigned long w = read_u64(pid, v + off);
+                            for (int t = 0; t < index_count; t++) {
+                                if ((tabs[t].record && w == tabs[t].record) || (tabs[t].inv && w == tabs[t].inv)) {
+                                    fprintf(stderr, "holder hop %s\n", tabs[t].name);
+                                    found = 1;
+                                }
+                            }
+                        }
+                    }
+                    if (!found) {
+                        unsigned char around[0x800];
+                        unsigned long base = at > 0x400 ? at - 0x400 : at;
+                        if (read_mem(pid, base, around, sizeof(around))) {
+                            for (int t = 0; t < index_count; t++) {
+                                size_t len = strlen(tabs[t].name);
+                                if (len < 3 || len > 24) continue;
+                                unsigned char pat[52];
+                                for (size_t c = 0; c < len; c++) {
+                                    pat[c * 2] = (unsigned char)tabs[t].name[c];
+                                    pat[c * 2 + 1] = 0;
+                                }
+                                pat[len * 2] = 0;
+                                pat[len * 2 + 1] = 0;
+                                if (memmem(around, sizeof(around), pat, len * 2 + 2)) {
+                                    fprintf(stderr, "holder text %s\n", tabs[t].name);
+                                    found = 1;
+                                }
+                            }
+                        }
+                    }
+                    if (!found) {
+                        fprintf(stderr, "holder ints");
+                        for (int d = -0x20; d <= 0x20; d += 4) {
+                            uint32_t v = read_u32(pid, at + (long)d);
+                            if (v < 14) fprintf(stderr, " %+d:%u", d, v);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                    hits++;
+                }
+            }
+        }
+        if (hf) fclose(hf);
+        free(hb);
+        fprintf(stderr, "holders %d\n", hits);
+    }
+    assign_pages:
+    goto assign_real;
+    if (0) {
+        unsigned char *ib = malloc(1 << 20);
+        int names = 0;
+        for (unsigned long off = 0; ib && off < IMAGE_SIZE && names < 80; off += (1 << 20) - 64) {
+            size_t chunk = (size_t)((IMAGE_SIZE - off) > (1 << 20) ? (1 << 20) : (IMAGE_SIZE - off));
+            if (!read_mem(pid, image + off, ib, chunk)) continue;
+            for (size_t i = 0; i + 8 < chunk && names < 80; i++) {
+                if (ib[i] != '.' || ib[i + 1] != '?' || ib[i + 2] != 'A') continue;
+                char text[96];
+                size_t n = 0;
+                while (i + n < chunk && n + 1 < sizeof(text) && ib[i + n] >= 0x20 && ib[i + n] < 0x7f) {
+                    text[n] = (char)ib[i + n];
+                    n++;
+                }
+                text[n] = '\0';
+                if (!strstr(text, "StashPanelContent@") && !strstr(text, "StashTabContainer") && !strstr(text, ".?AVStashView")) continue;
+                if (strstr(text, "lambda") && names > 8) continue;
+                fprintf(stderr, "rtti %s @%lx\n", text, off + i);
+                names++;
+                if (names >= 80) break;
+            }
+        }
+        free(ib);
+        fprintf(stderr, "rtti names %d\n", names);
+    }
+    if (0 && index_count >= 8) {
+        unsigned long buttons[MAX_TABS];
+        unsigned long array_at = 0;
+        unsigned long array_obj = 0;
+        for (int t = 0; t < index_count; t++) buttons[t] = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+        FILE *bf = fopen(path, "r");
+        unsigned char *bb = malloc(1 << 20);
+        char bl[1024];
+        int groups = 0;
+        while (bf && bb && groups < 12 && fgets(bl, sizeof(bl), bf)) {
+            if (strstr(bl, "/") || strstr(bl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(bl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size && groups < 12; off += (1 << 20) - 8) {
+                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, bb, chunk)) continue;
+                for (size_t i = 0; i + 8 <= chunk && groups < 12; i += 8) {
+                    unsigned long value = 0;
+                    memcpy(&value, bb + i, 8);
+                    int which = -1;
+                    for (int t = 0; t < index_count; t++) if (buttons[t] && value == buttons[t]) which = t;
+                    if (which < 0) continue;
+                    unsigned long at = a + off + i;
+                    int hits = 0;
+                    int seen_tab[MAX_TABS];
+                    memset(seen_tab, 0, sizeof(seen_tab));
+                    for (int d = 0; d < 32; d++) {
+                        unsigned long p = read_u64(pid, at + (unsigned)d * 8);
+                        for (int t = 0; t < index_count; t++) {
+                            if (buttons[t] && p == buttons[t] && !seen_tab[t]) {
+                                seen_tab[t] = 1;
+                                hits++;
+                            }
+                        }
+                    }
+                    if (hits < 8) continue;
+                    if (!array_at) array_at = at;
+                    groups++;
+                    if (groups >= 2) break;
+                    fprintf(stderr, "btngroup hits %d", hits);
+                    fprintf(stderr, " layout");
+                    for (int d = 0; d < 48; d++) {
+                        unsigned long p = read_u64(pid, at + (unsigned)d * 8);
+                        for (int t = 0; t < index_count; t++) if (buttons[t] && p == buttons[t]) fprintf(stderr, " %d:%s", d, tabs[t].name);
+                    }
+                    fprintf(stderr, " slots");
+                    for (int d = 0; d < 24; d++) {
+                        unsigned long p = read_u64(pid, at + (unsigned)d * 8);
+                        uint32_t v = read_u32(pid, at + (unsigned)d * 8);
+                        int named = 0;
+                        for (int t = 0; t < index_count; t++) if (buttons[t] && p == buttons[t]) named = 1;
+                        if (named) continue;
+                        fprintf(stderr, " %d=", d);
+                        if (v < 32) fprintf(stderr, "%u", v);
+                        else if (heap_ptr(p)) fprintf(stderr, "p");
+                        else fprintf(stderr, "x");
+                        for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, "page%d", s);
+                    }
+                    for (int d = 13; d <= 14; d++) {
+                        unsigned long p = read_u64(pid, at + (unsigned)d * 8);
+                        if (!heap_ptr(p)) continue;
+                        fprintf(stderr, " slot%d", d);
+                        unsigned long vt = read_u64(pid, p);
+                        if (vt >= image && vt < image + IMAGE_SIZE) fprintf(stderr, " vt/%lx", vt - image);
+                        for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                            unsigned long q = read_u64(pid, p + o2);
+                            for (int s = 0; s < seen_count; s++) if (q == seen_containers[s]) fprintf(stderr, " page%d+%x", s, o2);
+                            for (int t = 0; t < index_count; t++) {
+                                if (buttons[t] && q == buttons[t]) fprintf(stderr, " btn %s+%x", tabs[t].name, o2);
+                                if (tabs[t].record && q == tabs[t].record) fprintf(stderr, " rec %s+%x", tabs[t].name, o2);
+                                if (tabs[t].inv && q == tabs[t].inv) fprintf(stderr, " inv %s+%x", tabs[t].name, o2);
+                            }
+                            if (!heap_ptr(q) || in_image(image, q)) continue;
+                            uint32_t gw = read_u32(pid, q + GRID_W_OFF);
+                            uint32_t gh = read_u32(pid, q + GRID_H_OFF);
+                            if (gw >= 5 && gw <= 24 && gh >= 2 && gh <= 24) fprintf(stderr, " g+%x %ux%u", o2, gw, gh);
+                            char nm[96];
+                            if (read_wstring(pid, q, nm, sizeof(nm))) {
+                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s+%x", nm, o2);
+                            }
+                        }
+                    }
+                    fprintf(stderr, " before");
+                    for (int d = 1; d <= 24; d++) {
+                        uint32_t v = read_u32(pid, at - (unsigned)d * 4);
+                        if (v < 16) fprintf(stderr, " -%d:%u", d, v);
+                    }
+                    fprintf(stderr, " near");
+                    for (int d = -16; d < 64; d++) {
+                        unsigned long p = read_u64(pid, at + d * 8);
+                        if (!heap_ptr(p) || in_image(image, p)) continue;
+                        uint32_t gw = read_u32(pid, p + GRID_W_OFF);
+                        uint32_t gh = read_u32(pid, p + GRID_H_OFF);
+                        if (gw >= 5 && gw <= 24 && gh >= 2 && gh <= 24) fprintf(stderr, " g%d %ux%u", d, gw, gh);
+                        for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                            unsigned long q = read_u64(pid, p + o2);
+                            for (int s = 0; s < seen_count; s++) if (q == seen_containers[s]) fprintf(stderr, " p%d+%x s%d", d, o2, s);
+                        }
+                    }
+                    for (int t = 0; t < index_count; t++) if (seen_tab[t]) fprintf(stderr, " %s", tabs[t].name);
+                    for (int d = -8; d < 40; d++) {
+                        unsigned long p = read_u64(pid, at + d * 8);
+                        for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, " page%d@%d", s, d);
+                        uint32_t v = read_u32(pid, at + d * 8);
+                        if (v < 14) fprintf(stderr, " %d:%u", d, v);
+                    }
+                    fprintf(stderr, "\n");
+                    i += 32 * 8;
+                }
+            }
+        }
+        if (bf) fclose(bf);
+        free(bb);
+        fprintf(stderr, "btngroups %d array %d\n", groups, array_at ? 1 : 0);
+        if (array_at) {
+            FILE *af = fopen(path, "r");
+            unsigned char *ab = malloc(1 << 20);
+            char al[1024];
+            int ah = 0;
+            while (af && ab && ah < 8 && fgets(al, sizeof(al), af)) {
+                if (strstr(al, "/") || strstr(al, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(al, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && ah < 8; off += (1 << 20) - 8) {
+                    size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, ab, chunk)) continue;
+                    for (size_t i = 0; i + 8 <= chunk && ah < 8; i += 8) {
+                        unsigned long value = 0;
+                        memcpy(&value, ab + i, 8);
+                            if (value != array_at) continue;
+                        unsigned long at = a + off + i;
+                        if (!array_obj) array_obj = at - 0x10;
+                        ah++;
+                        fprintf(stderr, "arrayhold");
+                        unsigned long obj = 0;
+                        for (unsigned back = 0; back <= 0x100; back += 8) {
+                            unsigned long vt = read_u64(pid, at - back);
+                            if (vt >= image && vt < image + IMAGE_SIZE) {
+                                obj = at - back;
+                                fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                break;
+                            }
+                        }
+                        if (obj) {
+                            for (unsigned o2 = 0; o2 <= 0x200; o2 += 4) {
+                                uint32_t v = read_u32(pid, obj + o2);
+                                if (v < 14) fprintf(stderr, " %x:%u", o2, v);
+                            }
+                            for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                                unsigned long p = read_u64(pid, obj + o2);
+                                for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, " page%d+%x", s, o2);
+                                char nm[96];
+                                if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                                    for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s+%x", nm, o2);
+                                }
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+            }
+            if (af) fclose(af);
+            free(ab);
+            fprintf(stderr, "arrayholds %d obj %d\n", ah, array_obj ? 1 : 0);
+            {
+                unsigned char mem[MAX_TABS][0x200];
+                int have[MAX_TABS];
+                memset(have, 0, sizeof(have));
+                for (int t = 0; t < index_count; t++) {
+                    if (heap_ptr(buttons[t]) && read_mem(pid, buttons[t], mem[t], 0x200)) have[t] = 1;
+                }
+                for (unsigned off = 0; off < 0x200; off++) {
+                    int ones = 0;
+                    int zeros = 0;
+                    int who = -1;
+                    int present = 0;
+                    for (int t = 0; t < index_count; t++) {
+                        if (!have[t]) continue;
+                        present++;
+                        if (mem[t][off] == 1) { ones++; who = t; }
+                        if (mem[t][off] == 0) zeros++;
+                    }
+                    if (ones == 1 && zeros >= present - 1 && present >= 8) fprintf(stderr, "selflag %s +%x\n", tabs[who].name, off);
+                }
+            }
+            for (int t = 0; t < index_count; t++) {
+                unsigned long button = buttons[t];
+                if (!heap_ptr(button)) continue;
+                unsigned long queue[96];
+                int depthq[96];
+                unsigned long seenq[96];
+                int qh = 0, qt = 0, ns = 0;
+                queue[qt] = button;
+                depthq[qt++] = 0;
+                int found_page = 0;
+                while (qh < qt && ns < 80) {
+                    unsigned long cur = queue[qh];
+                    int d = depthq[qh++];
+                    int already = 0;
+                    for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                    if (already) continue;
+                    seenq[ns++] = cur;
+                    for (int s = 0; s < seen_count; s++) {
+                        if (cur == seen_containers[s] && read_u32(pid, cur + GRID_H_OFF) >= 8) {
+                            fprintf(stderr, "btnreach %s s%d d%d %ux%u items %u\n", tabs[t].name, s, d, read_u32(pid, cur + GRID_W_OFF), read_u32(pid, cur + GRID_H_OFF), read_u32(pid, cur + 0x190));
+                            found_page = 1;
+                        }
+                    }
+                    if (d >= 4) continue;
+                    for (unsigned off = 0; off <= 0x180; off += 8) {
+                        unsigned long next = read_u64(pid, cur + off);
+                        if (!heap_ptr(next) || in_image(image, next) || qt >= 96) continue;
+                        queue[qt] = next;
+                        depthq[qt++] = d + 1;
+                    }
+                }
+                (void)found_page;
+            }
+            if (array_obj) {
+                fprintf(stderr, "arrayobjfields");
+                for (unsigned off = 0; off <= 0x180; off += 4) {
+                    uint32_t v = read_u32(pid, array_obj + off);
+                    if (v > 0 && v < 14) fprintf(stderr, " %x:%u", off, v);
+                }
+                fprintf(stderr, "\n");
+                for (unsigned off = 0; off <= 0x180; off += 8) {
+                    unsigned long p = read_u64(pid, array_obj + off);
+                    for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, "arrayobj page%d +%x\n", s, off);
+                    char nm[96];
+                    if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, "arrayobj name %s +%x\n", nm, off);
+                    }
+                    if (!heap_ptr(p) || in_image(image, p)) continue;
+                    for (unsigned o2 = 0; o2 <= 0x100; o2 += 8) {
+                        unsigned long q = read_u64(pid, p + o2);
+                        for (int s = 0; s < seen_count; s++) if (q == seen_containers[s]) fprintf(stderr, "arrayobj page%d +%x +%x\n", s, off, o2);
+                        if (heap_ptr(q) && read_wstring(pid, q, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, "arrayobj name %s +%x +%x\n", nm, off, o2);
+                        }
+                    }
+                }
+            }
+            {
+                unsigned long header = read_u64(pid, array_at - 0x10) ? array_at - 0x10 : 0;
+                (void)header;
+                fprintf(stderr, "arrayobj");
+                unsigned long obj = array_at - 0x10;
+                for (unsigned off = 0; off <= 0x80; off += 8) {
+                    unsigned long p = read_u64(pid, obj + off);
+                    fprintf(stderr, " %x", off);
+                    if (p == array_at) fprintf(stderr, "=array");
+                    for (int t = 0; t < index_count; t++) {
+                        if (tabs[t].record && p == tabs[t].record) fprintf(stderr, "=rec:%s", tabs[t].name);
+                        if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, "=inv:%s", tabs[t].name);
+                    }
+                    if (!heap_ptr(p) || in_image(image, p)) continue;
+                    char nm[96];
+                    if (read_wstring(pid, p, nm, sizeof(nm))) fprintf(stderr, "=str");
+                    unsigned long vt = read_u64(pid, p);
+                    if (vt >= image && vt < image + IMAGE_SIZE) fprintf(stderr, "=vt/%lx", vt - image);
+                }
+                fprintf(stderr, "\n");
+                FILE *hf = fopen(path, "r");
+                unsigned char *hb = malloc(1 << 20);
+                char hl[1024];
+                int hh = 0;
+                unsigned long objaddr = array_at - 0x10;
+                while (hf && hb && hh < 8 && fgets(hl, sizeof(hl), hf)) {
+                    if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && hh < 8; off += (1 << 20) - 8) {
+                        size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, hb, chunk)) continue;
+                        for (size_t i = 0; i + 8 <= chunk && hh < 8; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, hb + i, 8);
+                            if (value != objaddr && value != array_at) continue;
+                            unsigned long at = a + off + i;
+                            if (at >= objaddr && at < objaddr + 0x90) continue;
+                            hh++;
+                            fprintf(stderr, "objhold");
+                            unsigned long parent = 0;
+                            for (unsigned back = 0; back <= 0x120; back += 8) {
+                                unsigned long vt = read_u64(pid, at - back);
+                                if (vt >= image && vt < image + IMAGE_SIZE) {
+                                    parent = at - back;
+                                    fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                    break;
+                                }
+                            }
+                            if (parent) {
+                                for (unsigned o2 = 0; o2 <= 0x240; o2 += 4) {
+                                    uint32_t v = read_u32(pid, parent + o2);
+                                    if (v > 0 && v < 14) fprintf(stderr, " %x:%u", o2, v);
+                                }
+                                for (unsigned o2 = 0; o2 <= 0x240; o2 += 8) {
+                                    unsigned long p = read_u64(pid, parent + o2);
+                                    for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, " page%d+%x", s, o2);
+                                    char nm[96];
+                                    if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s+%x", nm, o2);
+                                    }
+                                    for (int t = 0; t < index_count; t++) {
+                                        if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s+%x", tabs[t].name, o2);
+                                        if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s+%x", tabs[t].name, o2);
+                                    }
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                }
+                if (hf) fclose(hf);
+                free(hb);
+                fprintf(stderr, "objholds %d\n", hh);
+            }
+            {
+                unsigned long owner = 0;
+                for (unsigned back = 0; back <= 0x400; back += 8) {
+                    unsigned long vt = read_u64(pid, array_at - back);
+                    if (vt >= image && vt < image + IMAGE_SIZE) {
+                        owner = array_at - back;
+                        fprintf(stderr, "arrayowner back %x vt %lx\n", back, vt - image);
+                        break;
+                    }
+                }
+                if (owner) {
+                    fprintf(stderr, "arrayownerfields");
+                    for (unsigned off = 0; off <= 0x300; off += 4) {
+                        uint32_t v = read_u32(pid, owner + off);
+                        if (v > 0 && v < 14) fprintf(stderr, " %x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n");
+                    for (unsigned off = 0; off <= 0x300; off += 8) {
+                        unsigned long p = read_u64(pid, owner + off);
+                        for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, "arrayowner page%d +%x\n", s, off);
+                        char nm[96];
+                        if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, "arrayowner name %s +%x\n", nm, off);
+                        }
+                    }
+                }
+            }
+            fprintf(stderr, "arraybefore");
+            for (int d = 1; d <= 16; d++) {
+                unsigned long p = read_u64(pid, array_at - (unsigned)d * 8);
+                uint32_t v = read_u32(pid, array_at - (unsigned)d * 8);
+                fprintf(stderr, " -%d:", d);
+                if (v < 32) fprintf(stderr, "%u", v);
+                else if (heap_ptr(p)) fprintf(stderr, "p");
+                else if (p >= image && p < image + IMAGE_SIZE) fprintf(stderr, "img");
+                else fprintf(stderr, "x");
+            }
+            fprintf(stderr, "\n");
+            for (unsigned back = 0; back <= 0x800; back += 8) {
+                unsigned long vt = read_u64(pid, array_at - back);
+                if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                fprintf(stderr, "arrayvt %x %lx\n", back, vt - image);
+                break;
+            }
+        }
+        if (array_at) {
+            unsigned long panel = 0;
+            for (unsigned back = 0; back <= 0x200; back += 8) {
+                unsigned long vt = read_u64(pid, array_at - back);
+                if (vt >= image && vt < image + IMAGE_SIZE) {
+                    panel = array_at - back;
+                    fprintf(stderr, "panelback %x vt %lx\n", back, vt - image);
+                    break;
+                }
+            }
+            if (panel) {
+                fprintf(stderr, "panelfields");
+                for (unsigned off = 0; off <= 0x280; off += 4) {
+                    uint32_t v = read_u32(pid, panel + off);
+                    if (v < 14) fprintf(stderr, " %x:%u", off, v);
+                }
+                fprintf(stderr, "\n");
+                for (unsigned off = 0; off <= 0x280; off += 8) {
+                    unsigned long p = read_u64(pid, panel + off);
+                    for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, "panelpage %x s%d\n", off, s);
+                    char nm[96];
+                    if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, "panelname %x %s\n", off, nm);
+                    }
+                    if (read_wstring(pid, panel + off, nm, sizeof(nm))) {
+                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, "panelinline %x %s\n", off, nm);
+                    }
+                }
+            }
+        }
+        {
+            unsigned char mem[MAX_TABS][0x180];
+            int have[MAX_TABS];
+            memset(mem, 0, sizeof(mem));
+            memset(have, 0, sizeof(have));
+            for (int t = 0; t < index_count; t++) {
+                if (heap_ptr(buttons[t]) && read_mem(pid, buttons[t], mem[t], 0x180)) have[t] = 1;
+            }
+            for (unsigned off = 0; off < 0x180; off++) {
+                int best = 0;
+                unsigned char mode = 0;
+                for (int t = 0; t < index_count; t++) {
+                    if (!have[t]) continue;
+                    int n = 0;
+                    for (int u = 0; u < index_count; u++) if (have[u] && mem[u][off] == mem[t][off]) n++;
+                    if (n > best) { best = n; mode = mem[t][off]; }
+                }
+                int differ = 0;
+                int who = -1;
+                for (int t = 0; t < index_count; t++) {
+                    if (have[t] && mem[t][off] != mode) { differ++; who = t; }
+                }
+                if (differ == 1) fprintf(stderr, "selbtn %s +%x %u vs %u\n", tabs[who].name, off, mem[who][off], mode);
+            }
+            unsigned char wmem[MAX_TABS][0x120];
+            int whave[MAX_TABS];
+            memset(wmem, 0, sizeof(wmem));
+            memset(whave, 0, sizeof(whave));
+            for (int t = 0; t < index_count; t++) {
+                unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                if (heap_ptr(widget) && read_mem(pid, widget, wmem[t], 0x120)) whave[t] = 1;
+            }
+            for (unsigned off = 0; off < 0x120; off++) {
+                int best = 0;
+                unsigned char mode = 0;
+                for (int t = 0; t < index_count; t++) {
+                    if (!whave[t]) continue;
+                    int n = 0;
+                    for (int u = 0; u < index_count; u++) if (whave[u] && wmem[u][off] == wmem[t][off]) n++;
+                    if (n > best) { best = n; mode = wmem[t][off]; }
+                }
+                int differ = 0;
+                int who = -1;
+                for (int t = 0; t < index_count; t++) {
+                    if (whave[t] && wmem[t][off] != mode) { differ++; who = t; }
+                }
+                if (differ == 1) fprintf(stderr, "selwid %s +%x %u vs %u\n", tabs[who].name, off, wmem[who][off], mode);
+            }
+        }
+        for (int s = 0; s < seen_count; s++) {
+            if (read_u32(pid, seen_containers[s] + GRID_H_OFF) < 8) continue;
+            fprintf(stderr, "btnlink s%d", s);
+            for (int t = 0; t < index_count; t++) {
+                unsigned long button = buttons[t];
+                if (!heap_ptr(button)) continue;
+                for (unsigned off = 0; off < 0x400; off += 8) {
+                    unsigned long v = read_u64(pid, button + off);
+                    if (v == seen_containers[s]) fprintf(stderr, " %s +%x", tabs[t].name, off);
+                    if (!heap_ptr(v) || in_image(image, v)) continue;
+                    for (unsigned o2 = 0; o2 < 0x200; o2 += 8) {
+                        if (read_u64(pid, v + o2) == seen_containers[s]) fprintf(stderr, " %s +%x +%x", tabs[t].name, off, o2);
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    if (0 && index_count >= 8) {
+        unsigned long needles[MAX_TABS];
+        int nneedles = 0;
+        for (int t = 0; t < index_count; t++) {
+            unsigned long first = read_u64(pid, tabs[t].record);
+            if (heap_ptr(first)) needles[nneedles++] = first;
+        }
+        fprintf(stderr, "nameptrs %d\n", nneedles);
+        FILE *hf = fopen(path, "r");
+        unsigned char *hb = malloc(1 << 20);
+        char hl[1024];
+        int hh = 0;
+        while (hf && hb && hh < 40 && fgets(hl, sizeof(hl), hf)) {
+            if (strstr(hl, "/") || strstr(hl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size && hh < 40; off += (1 << 20) - 8) {
+                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, hb, chunk)) continue;
+                for (size_t i = 0; i + 8 <= chunk && hh < 40; i += 8) {
+                    unsigned long value = 0;
+                    memcpy(&value, hb + i, 8);
+                    int which = -1;
+                    for (int n = 0; n < nneedles; n++) if (value == needles[n]) which = n;
+                    if (which < 0) continue;
+                    unsigned long at = a + off + i;
+                    int in_record = 0;
+                    for (int t = 0; t < index_count; t++) {
+                        if (at >= tabs[t].record && at < tabs[t].record + SIDEBAR_STRIDE) in_record = 1;
+                    }
+                    if (in_record) continue;
+                    hh++;
+                    fprintf(stderr, "nameptrhold %d", which);
+                    for (int d = -6; d <= 10; d++) {
+                        char nm[96];
+                        if (read_wstring(pid, at + d * 8, nm, sizeof(nm))) fprintf(stderr, " w%d:%s", d, nm);
+                        unsigned long p = read_u64(pid, at + d * 8);
+                        if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) fprintf(stderr, " p%d:%s", d, nm);
+                    }
+                    for (int d = -4; d <= 8; d++) {
+                        unsigned long p = read_u64(pid, at + d * 8);
+                        for (int s = 0; s < seen_count; s++) if (p == seen_containers[s]) fprintf(stderr, " page%d@%d", s, d);
+                        if (!heap_ptr(p)) continue;
+                        uint32_t gw = read_u32(pid, p + GRID_W_OFF);
+                        uint32_t gh = read_u32(pid, p + GRID_H_OFF);
+                        if (gw >= 5 && gw <= 24 && gh >= 2 && gh <= 24) fprintf(stderr, " g@%d %ux%u", d, gw, gh);
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
+        if (hf) fclose(hf);
+        free(hb);
+        fprintf(stderr, "nameptrholds %d\n", hh);
+    }
+    if (index_count >= 8) {
+        FILE *gf = fopen(path, "r");
+        unsigned char *gb = malloc(1 << 20);
+        char gl[1024];
+        int added = 0;
+        while (gf && gb && fgets(gl, sizeof(gl), gf)) {
+            if (strstr(gl, "/") || strstr(gl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(gl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, gb, chunk)) continue;
+                for (size_t i = 0; i + 8 <= chunk; i += 4) {
+                    uint32_t gw = 0, gh = 0;
+                    memcpy(&gw, gb + i, 4);
+                    memcpy(&gh, gb + i + 4, 4);
+                    if (gw != 12 || gh < 8 || gh > 12) continue;
+                    unsigned long container = a + off + i - GRID_W_OFF;
+                    if (!heap_ptr(read_u64(pid, container + MAP_OFF))) continue;
+                    int known = 0;
+                    for (int s = 0; s < seen_count; s++) if (seen_containers[s] == container) known = 1;
+                    if (known) continue;
+                    int probe_n = 0;
+                    walk_inventory(pid, image, container, 0, items, &probe_n, MAX_ITEMS);
+                    uint32_t stored = read_u32(pid, container + 0x190);
+                    if (probe_n <= 0 || stored != (uint32_t)probe_n) continue;
+                    if (seen_count >= 32) continue;
+                    int slot = seen_count++;
+                    seen_containers[slot] = container;
+                    seen_view_at[slot] = container;
+                    seen_views[slot] = 1;
+                    added++;
+                    fprintf(stderr, "found %ux%u items %d stored %u kind %u\n", gw, gh, probe_n, stored, read_u32(pid, container + 0x1e8));
+                }
+            }
+        }
+        if (gf) fclose(gf);
+        free(gb);
+        fprintf(stderr, "found extra %d\n", added);
+        if (added > 0 || seen_count > 1) {
+            FILE *nf = fopen(path, "r");
+            unsigned char *nb = malloc(1 << 20);
+            char nl[1024];
+            int hits = 0;
+            while (0 && nf && nb && hits < 30 && fgets(nl, sizeof(nl), nf)) {
+                if (strstr(nl, "/") || strstr(nl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(nl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && hits < 30; off += (1 << 20) - 96) {
+                    size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, nb, chunk)) continue;
+                    for (int t = 0; t < index_count && hits < 30; t++) {
+                        size_t len = strlen(tabs[t].name);
+                        if (len < 3 || len > 24) continue;
+                        unsigned char pat[48];
+                        for (size_t c = 0; c < len; c++) {
+                            pat[c * 2] = (unsigned char)tabs[t].name[c];
+                            pat[c * 2 + 1] = 0;
+                        }
+                        unsigned char *p = nb;
+                        while (hits < 30 && (p = memmem(p, nb + chunk - p, pat, len * 2)) != NULL) {
+                            unsigned long addr = a + off + (unsigned long)(p - nb);
+                            int sidebar = 0;
+                            for (int u = 0; u < index_count; u++) {
+                                if (addr >= tabs[u].record && addr < tabs[u].record + SIDEBAR_STRIDE) sidebar = 1;
+                                unsigned long first = read_u64(pid, tabs[u].record);
+                                if (heap_ptr(first) && addr >= first && addr < first + 64) sidebar = 1;
+                            }
+                            if (!sidebar) {
+                                for (int d = -0x80; d <= 0x80; d += 8) {
+                                    unsigned long v = read_u64(pid, addr + d);
+                                    for (int s = 0; s < seen_count; s++) {
+                                        if (v == seen_containers[s] && read_u32(pid, seen_containers[s] + GRID_H_OFF) >= 8) {
+                                            fprintf(stderr, "nearname %s s%d d%d\n", tabs[t].name, s, d);
+                                            hits++;
+                                        }
+                                    }
+                                }
+                            }
+                            p += 2;
+                        }
+                    }
+                }
+            }
+            if (nf) fclose(nf);
+            free(nb);
+            fprintf(stderr, "nearnames %d\n", hits);
+            for (int s = 0; s < seen_count; s++) {
+                unsigned long container = seen_containers[s];
+                if (read_u32(pid, container + 0x190) == 0 || read_u32(pid, container + 0x190) > 200) continue;
+                unsigned long item_ptrs[8];
+                int nitem = 0;
+                unsigned long sentinel = read_u64(pid, container + MAP_OFF);
+                unsigned long root = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+                unsigned long node = root;
+                for (int guard = 0; guard < 256 && heap_ptr(node) && node != sentinel; guard++) {
+                    unsigned long left = read_u64(pid, node);
+                    if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                    node = left;
+                }
+                unsigned long visited[128];
+                int seen_nodes = 0;
+                while (heap_ptr(node) && node != sentinel && read_u8(pid, node + 0x19) == 0 && seen_nodes < 128 && nitem < 8) {
+                    int dup = 0;
+                    for (int z = 0; z < seen_nodes; z++) if (visited[z] == node) dup = 1;
+                    if (dup) break;
+                    visited[seen_nodes++] = node;
+                    unsigned long value = read_u64(pid, node + 0x28);
+                    unsigned long item_ptr = heap_ptr(value) ? read_u64(pid, value) : 0;
+                    if (heap_ptr(item_ptr)) item_ptrs[nitem++] = item_ptr;
+                    unsigned long right = read_u64(pid, node + 0x10);
+                    if (heap_ptr(right) && right != sentinel && read_u8(pid, right + 0x19) == 0) {
+                        node = right;
+                        for (int guard = 0; guard < 64; guard++) {
+                            unsigned long left = read_u64(pid, node);
+                            if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                            node = left;
+                        }
+                        continue;
+                    }
+                    int climbed = 0;
+                    for (;;) {
+                        unsigned long parent = read_u64(pid, node + 8);
+                        if (!heap_ptr(parent) || parent == sentinel) { climbed = 1; node = 0; break; }
+                        if (read_u64(pid, parent + 0x10) == node) { node = parent; continue; }
+                        node = parent;
+                        break;
+                    }
+                    if (climbed) break;
+                }
+                fprintf(stderr, "itemshare s%d n %d kind %u", s, nitem, read_u32(pid, container + 0x1e8));
+                if (nitem > 0) {
+                    uint32_t keys[2] = {read_u32(pid, item_ptrs[0] + 0x38), read_u32(pid, item_ptrs[0] + 4)};
+                    for (int k = 0; k < 2; k++) {
+                        fprintf(stderr, " key %u", keys[k]);
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long roots[3] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0};
+                            for (int r = 0; r < 3; r++) {
+                                if (r == 0 && !tabs[t].record) continue;
+                                if (r != 0 && !heap_ptr(roots[r])) continue;
+                                unsigned span = r == 0 ? 0xB0 : 0x200;
+                                for (unsigned o2 = 0; o2 < span; o2 += 4) {
+                                    if (read_u32(pid, roots[r] + o2) == keys[k]) fprintf(stderr, " %s r%d +%x", tabs[t].name, r, o2);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (nitem > 1) {
+                    for (unsigned off = 0; off <= 0xC0; off += 4) {
+                        uint32_t first = read_u32(pid, item_ptrs[0] + off);
+                        int same = 1;
+                        for (int k = 1; k < nitem; k++) if (read_u32(pid, item_ptrs[k] + off) != first) same = 0;
+                        if (!same || first < 16 || first > 1000000) continue;
+                        fprintf(stderr, " %x:%u", off, first);
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+            for (int s = 0; s < seen_count; s++) {
+                if (read_u32(pid, seen_containers[s] + GRID_H_OFF) < 8) continue;
+                unsigned long container = seen_containers[s];
+                FILE *vf = fopen(path, "r");
+                unsigned char *vb = malloc(1 << 20);
+                char vl[1024];
+                int views = 0;
+                unsigned long view = 0;
+                while (vf && vb && views < 4 && fgets(vl, sizeof(vl), vf)) {
+                    if (strstr(vl, "/") || strstr(vl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(vl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && views < 4; off += (1 << 20) - 8) {
+                        size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, vb, chunk)) continue;
+                        for (size_t i = 0; i + 8 <= chunk && views < 4; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, vb + i, 8);
+                            if (value != container) continue;
+                            unsigned long at = a + off + i;
+                            if (at < VIEW_CONTAINER_OFF) continue;
+                            unsigned long cand = at - VIEW_CONTAINER_OFF;
+                            if (read_u64(pid, cand) != image + ITEM_VIEW_RVA) continue;
+                            views++;
+                            view = cand;
+                        }
+                    }
+                }
+                if (vf) fclose(vf);
+                free(vb);
+                fprintf(stderr, "pageviews s%d %d\n", s, views);
+                if (view) {
+                    fprintf(stderr, "viewtab s%d", s);
+                    unsigned long roots[12];
+                    int nroots = 0;
+                    roots[nroots++] = view;
+                    for (unsigned off = 0; off <= 0x300 && nroots < 12; off += 8) {
+                        unsigned long child = read_u64(pid, view + off);
+                        if (!heap_ptr(child) || in_image(image, child)) continue;
+                        unsigned long vt = read_u64(pid, child);
+                        if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                        roots[nroots++] = child;
+                    }
+                    for (int r = 0; r < nroots; r++) {
+                        for (unsigned off = 0; off <= 0x300; off += 8) {
+                            unsigned long p = read_u64(pid, roots[r] + off);
+                            for (int t = 0; t < index_count; t++) {
+                                unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                                unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                                if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s r%d +%x", tabs[t].name, r, off);
+                                if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s r%d +%x", tabs[t].name, r, off);
+                                if (widget && p == widget) fprintf(stderr, " wid %s r%d +%x", tabs[t].name, r, off);
+                                if (button && p == button) fprintf(stderr, " btn %s r%d +%x vt %d", tabs[t].name, r, off, in_image(image, read_u64(pid, button)));
+                            }
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (read_u32(pid, container + 0x190) > 0 && read_u32(pid, container + 0x190) < 200) {
+                    fprintf(stderr, "invdeep s%d", s);
+                    for (int t = 0; t < index_count; t++) {
+                        if (!heap_ptr(tabs[t].inv)) continue;
+                        unsigned long queue[64];
+                        int depthq[64];
+                        unsigned long seenq[64];
+                        int qh = 0, qt = 0, ns = 0;
+                        queue[qt] = tabs[t].inv;
+                        depthq[qt++] = 0;
+                        int hit = 0;
+                        while (qh < qt && ns < 48 && !hit) {
+                            unsigned long cur = queue[qh];
+                            int d = depthq[qh++];
+                            int already = 0;
+                            for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                            if (already) continue;
+                            seenq[ns++] = cur;
+                            if (cur == container || cur == view) {
+                                fprintf(stderr, " %s d%d", tabs[t].name, d);
+                                hit = 1;
+                                break;
+                            }
+                            if (d >= 3) continue;
+                            for (unsigned off = 0; off <= 0x200; off += 8) {
+                                unsigned long next = read_u64(pid, cur + off);
+                                if (next == container || (view && next == view)) {
+                                    fprintf(stderr, " %s d%d +%x", tabs[t].name, d, off);
+                                    hit = 1;
+                                    break;
+                                }
+                                if (!heap_ptr(next) || in_image(image, next) || qt >= 64) continue;
+                                queue[qt] = next;
+                                depthq[qt++] = d + 1;
+                            }
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (read_u32(pid, container + 0x190) > 0 && read_u32(pid, container + 0x190) < 200) {
+                    unsigned long queue[96];
+                    int depthq[96];
+                    unsigned long seenq[96];
+                    int qh = 0, qt = 0, ns = 0;
+                    queue[qt] = container;
+                    depthq[qt++] = 0;
+                    fprintf(stderr, "boxdeep s%d", s);
+                    while (qh < qt && ns < 80) {
+                        unsigned long cur = queue[qh];
+                        int d = depthq[qh++];
+                        int already = 0;
+                        for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                        if (already) continue;
+                        seenq[ns++] = cur;
+                        char nm[96];
+                        if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " %s d%d", nm, d);
+                        }
+                        for (int t = 0; t < index_count; t++) {
+                            if (tabs[t].inv && cur == tabs[t].inv) fprintf(stderr, " inv %s d%d", tabs[t].name, d);
+                            if (tabs[t].record && cur == tabs[t].record) fprintf(stderr, " rec %s d%d", tabs[t].name, d);
+                        }
+                        if (d >= 3) continue;
+                        for (unsigned off = 0; off <= 0x200; off += 8) {
+                            unsigned long next = read_u64(pid, cur + off);
+                            if (!heap_ptr(next) || in_image(image, next) || qt >= 96) continue;
+                            queue[qt] = next;
+                            depthq[qt++] = d + 1;
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (view) {
+                    FILE *hf = fopen(path, "r");
+                    unsigned char *hb = malloc(1 << 20);
+                    char hl[1024];
+                    int hh = 0;
+                    int ch = 0;
+                    while (hf && hb && hh < 6 && fgets(hl, sizeof(hl), hf)) {
+                        if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && hh < 6; off += (1 << 20) - 8) {
+                            size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, hb, chunk)) continue;
+                            for (size_t i = 0; i + 8 <= chunk && hh < 6; i += 4) {
+                                unsigned long value = 0;
+                                memcpy(&value, hb + i, 8);
+                                if (value == container) ch++;
+                                if (value != view && value != view - 8 && value != view - 0x10 && value != view - 0x18 && value != view - 0x20) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= view && at < view + 0x310) continue;
+                                hh++;
+                                fprintf(stderr, "viewhold s%d", s);
+                                for (int d = -4; d <= 8; d++) {
+                                    unsigned long p = read_u64(pid, at + d * 8);
+                                    if (!heap_ptr(p)) continue;
+                                    if (read_u64(pid, p) == image + ITEM_VIEW_RVA) fprintf(stderr, " view@%d", d);
+                                }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                    }
+                    if (hf) fclose(hf);
+                    free(hb);
+                    fprintf(stderr, "viewholds s%d %d viewok %d containerholds %d\n", s, hh, read_u64(pid, view) == image + ITEM_VIEW_RVA && read_u64(pid, view + VIEW_CONTAINER_OFF) == container, ch);
+                    {
+                        unsigned long start = view;
+                        int back = 0;
+                        for (; back < 64; back++) {
+                            unsigned long prev = start - 0x310;
+                            if (read_u64(pid, prev) != image + ITEM_VIEW_RVA) break;
+                            start = prev;
+                        }
+                        fprintf(stderr, "viewcluster s%d back %d", s, back);
+                        for (unsigned delta = 0x40; delta <= 0x8000; delta += 8) {
+                            if (read_u64(pid, view - delta) != image + ITEM_VIEW_RVA) continue;
+                            unsigned long other = read_u64(pid, view - delta + VIEW_CONTAINER_OFF);
+                            if (other != container) continue;
+                            fprintf(stderr, " prevsame %x", delta);
+                            break;
+                        }
+                        for (unsigned delta = 0x40; delta <= 0x8000; delta += 8) {
+                            if (read_u64(pid, view + delta) != image + ITEM_VIEW_RVA) continue;
+                            unsigned long other = read_u64(pid, view + delta + VIEW_CONTAINER_OFF);
+                            if (other != container) continue;
+                            fprintf(stderr, " nextsame %x", delta);
+                            break;
+                        }
+                        fprintf(stderr, "\n");
+                        unsigned long pool = view;
+                        for (int step = 0; step < 32; step++) {
+                            unsigned long found_prev = 0;
+                            for (unsigned delta = 0x40; delta <= 0x2000; delta += 8) {
+                                if (read_u64(pid, pool - delta) != image + ITEM_VIEW_RVA) continue;
+                                if (read_u64(pid, pool - delta + VIEW_CONTAINER_OFF) != container) continue;
+                                found_prev = pool - delta;
+                                break;
+                            }
+                            if (!found_prev) break;
+                            pool = found_prev;
+                        }
+                        FILE *cf = fopen(path, "r");
+                        unsigned char *cb = malloc(1 << 20);
+                        char cl[1024];
+                        int chits = 0;
+                        while (cf && cb && chits < 6 && fgets(cl, sizeof(cl), cf)) {
+                            unsigned long a = 0, baddr = 0;
+                            char perms[8];
+                            if (sscanf(cl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                            if (perms[0] != 'r' || perms[1] != 'w' || baddr <= a) continue;
+                            unsigned long size = baddr - a;
+                            if (size < 0x1000 || size > 0x40000000UL) continue;
+                            for (unsigned long off = 0; off < size && chits < 6; off += (1 << 20) - 8) {
+                                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                if (!read_mem(pid, a + off, cb, chunk)) continue;
+                                for (size_t i = 0; i + 8 <= chunk && chits < 6; i += 8) {
+                                    unsigned long value = 0;
+                                    memcpy(&value, cb + i, 8);
+                                    if (value != start && value != view && value != pool) continue;
+                                    unsigned long at = a + off + i;
+                                    if (at >= view - 0x4000 && at < view + 0x4000) continue;
+                                    chits++;
+                                    fprintf(stderr, "clusterhold s%d", s);
+                                    for (unsigned b = 0; b <= 0x80; b += 8) {
+                                        unsigned long vt = read_u64(pid, at - b);
+                                        if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                                        fprintf(stderr, " vt-%x/%lx", b, vt - image);
+                                        unsigned long obj = at - b;
+                                        for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                                            unsigned long q = read_u64(pid, obj + o2);
+                                            for (int t = 0; t < index_count; t++) {
+                                                if (tabs[t].inv && q == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                                if (tabs[t].record && q == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                            }
+                                            char nm[96];
+                                            if (heap_ptr(q) && read_wstring(pid, q, nm, sizeof(nm))) {
+                                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", nm);
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    fprintf(stderr, "\n");
+                                }
+                            }
+                        }
+                        if (cf) fclose(cf);
+                        free(cb);
+                        fprintf(stderr, "clusterholds s%d %d\n", s, chits);
+                    }
+                }
+                if (view) {
+                    fprintf(stderr, "viewparent s%d", s);
+                    {
+                        FILE *hf = fopen(path, "r");
+                        unsigned char *hb = malloc(1 << 20);
+                        char hl[1024];
+                        int hh = 0;
+                        while (hf && hb && hh < 8 && fgets(hl, sizeof(hl), hf)) {
+                            unsigned long a = 0, baddr = 0;
+                            char perms[8];
+                            if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                            if (perms[0] != 'r' || perms[1] != 'w' || baddr <= a) continue;
+                            unsigned long size = baddr - a;
+                            if (size < 0x10000 || size > 0x40000000UL) continue;
+                            for (unsigned long off = 0; off < size && hh < 8; off += (1 << 20) - 8) {
+                                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                if (!read_mem(pid, a + off, hb, chunk)) continue;
+                                for (size_t i = 0; i + 8 <= chunk && hh < 8; i += 8) {
+                                    unsigned long value = 0;
+                                    memcpy(&value, hb + i, 8);
+                                    if (value != view) continue;
+                                    unsigned long at = a + off + i;
+                                    if (at >= view && at < view + 0x310) continue;
+                                    hh++;
+                                    fprintf(stderr, " hold");
+                                    for (unsigned back = 0; back <= 0x80; back += 8) {
+                                        unsigned long vt = read_u64(pid, at - back);
+                                        if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                                        fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                        unsigned long obj = at - back;
+                                        for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                                            unsigned long q = read_u64(pid, obj + o2);
+                                            for (int t = 0; t < index_count; t++) {
+                                                if (tabs[t].inv && q == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                                if (tabs[t].record && q == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                            }
+                                            char nm[96];
+                                            if (heap_ptr(q) && read_wstring(pid, q, nm, sizeof(nm))) {
+                                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", nm);
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (hf) fclose(hf);
+                        free(hb);
+                        fprintf(stderr, " holds %d", hh);
+                    }
+                    for (unsigned off = 0; off <= 0x300; off += 8) {
+                        unsigned long p = read_u64(pid, view + off);
+                        if (!heap_ptr(p) || in_image(image, p)) continue;
+                        int back = 0;
+                        for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                            if (read_u64(pid, p + o2) == view) { back = 1; break; }
+                        }
+                        if (!back) continue;
+                        fprintf(stderr, " +%x", off);
+                        for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                            unsigned long q = read_u64(pid, p + o2);
+                            for (int t = 0; t < index_count; t++) {
+                                if (tabs[t].inv && q == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                if (tabs[t].record && q == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                            }
+                            char nm[96];
+                            if (heap_ptr(q) && read_wstring(pid, q, nm, sizeof(nm))) {
+                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", nm);
+                            }
+                        }
+                        for (unsigned o2 = 0; o2 <= 0x180; o2 += 4) {
+                            uint32_t v = read_u32(pid, p + o2);
+                            if (v > 0 && v < 14) fprintf(stderr, " %x:%u", o2, v);
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                    if (view) {
+                        fprintf(stderr, "viewid s%d", s);
+                        for (unsigned off = 0; off <= 0x300; off += 4) {
+                            uint32_t id = read_u32(pid, view + off);
+                            if (id < 16 || id > 100000) continue;
+                            int owners = 0;
+                            int owner = -1;
+                            for (int t = 0; t < index_count; t++) {
+                                int hit = 0;
+                                unsigned long roots[4] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0, tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0};
+                                for (int r = 0; r < 4; r++) {
+                                    if (r == 0 && !tabs[t].record) continue;
+                                    if (r != 0 && !heap_ptr(roots[r])) continue;
+                                    unsigned span = r == 0 ? 0xB0 : 0x180;
+                                    for (unsigned o2 = 0; o2 < span; o2 += 4) if (read_u32(pid, roots[r] + o2) == id) hit = 1;
+                                }
+                                if (hit) { owners++; owner = t; }
+                            }
+                            if (owners == 1) {
+                                fprintf(stderr, " %x:%u %s", off, id, tabs[owner].name);
+                                unsigned long roots[4] = {tabs[owner].record, tabs[owner].inv, tabs[owner].record ? read_u64(pid, tabs[owner].record + 0x20) : 0, tabs[owner].record ? read_u64(pid, tabs[owner].record + 0xA8) : 0};
+                                for (int r = 0; r < 4; r++) {
+                                    if (r == 0 && !tabs[owner].record) continue;
+                                    if (r != 0 && !heap_ptr(roots[r])) continue;
+                                    unsigned span = r == 0 ? 0xB0 : 0x180;
+                                    for (unsigned o2 = 0; o2 < span; o2 += 4) if (read_u32(pid, roots[r] + o2) == id) fprintf(stderr, "@r%d+%x", r, o2);
+                                }
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+                if (view) {
+                    unsigned long queue[160];
+                    int depthq[160];
+                    int fromq[160];
+                    unsigned fromoff[160];
+                    unsigned long seenq[160];
+                    int qh = 0, qt = 0, ns = 0;
+                    queue[qt] = view;
+                    depthq[qt] = 0;
+                    fromq[qt] = -1;
+                    fromoff[qt] = 0;
+                    qt++;
+                    while (qh < qt && ns < 140) {
+                        unsigned long cur = queue[qh];
+                        int d = depthq[qh];
+                        int self = qh;
+                        qh++;
+                        int already = 0;
+                        for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                        if (already) continue;
+                        seenq[ns++] = cur;
+                        for (int t = 0; t < index_count; t++) {
+                            if ((tabs[t].inv && cur == tabs[t].inv) || (tabs[t].record && cur == tabs[t].record)) {
+                                fprintf(stderr, "invpath s%d %s", s, tabs[t].name);
+                                int node = self;
+                                int guard = 0;
+                                while (node >= 0 && guard++ < 8) {
+                                    fprintf(stderr, " +%x", fromoff[node]);
+                                    node = fromq[node];
+                                }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                        if (d >= 5) continue;
+                        for (unsigned off = 0; off <= 0x200; off += 8) {
+                            unsigned long next = read_u64(pid, cur + off);
+                            if (!heap_ptr(next) || in_image(image, next) || qt >= 160) continue;
+                            queue[qt] = next;
+                            depthq[qt] = d + 1;
+                            fromq[qt] = self;
+                            fromoff[qt] = off;
+                            qt++;
+                        }
+                    }
+                }
+                if (view) {
+                    unsigned long queue[128];
+                    int depthq[128];
+                    unsigned long seenq[128];
+                    int qh = 0, qt = 0, ns = 0;
+                    int hits[MAX_TABS];
+                    memset(hits, 0, sizeof(hits));
+                    queue[qt] = view;
+                    depthq[qt++] = 0;
+                    while (qh < qt && ns < 120) {
+                        unsigned long cur = queue[qh];
+                        int d = depthq[qh++];
+                        int already = 0;
+                        for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                        if (already) continue;
+                        seenq[ns++] = cur;
+                        for (int t = 0; t < index_count; t++) {
+                            if (tabs[t].inv && cur == tabs[t].inv) hits[t]++;
+                            if (tabs[t].record && cur == tabs[t].record) hits[t]++;
+                        }
+                        if (d >= 5) continue;
+                        for (unsigned off = 0; off <= 0x200; off += 8) {
+                            unsigned long next = read_u64(pid, cur + off);
+                            if (!heap_ptr(next) || in_image(image, next) || qt >= 128) continue;
+                            unsigned long vt = read_u64(pid, next);
+                            int known = 0;
+                            for (int t = 0; t < index_count; t++) if (next == tabs[t].inv || next == tabs[t].record) known = 1;
+                            if (!known && (vt < image || vt >= image + IMAGE_SIZE)) continue;
+                            queue[qt] = next;
+                            depthq[qt++] = d + 1;
+                        }
+                    }
+                    fprintf(stderr, "invhit s%d %ux%u items %u", s, read_u32(pid, container + GRID_W_OFF), read_u32(pid, container + GRID_H_OFF), read_u32(pid, container + 0x190));
+                    for (int t = 0; t < index_count; t++) if (hits[t]) fprintf(stderr, " %s:%d", tabs[t].name, hits[t]);
+                    fprintf(stderr, "\n");
+                }
+                if (views == 0 && read_u32(pid, container + 0x190) > 0 && read_u32(pid, container + 0x190) < 200) {
+                    unsigned long owners[8];
+                    int nowners = 0;
+                    FILE *hf = fopen(path, "r");
+                    unsigned char *hb = malloc(1 << 20);
+                    char hl[1024];
+                    while (hf && hb && nowners < 8 && fgets(hl, sizeof(hl), hf)) {
+                        if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && nowners < 8; off += (1 << 20) - 8) {
+                            size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, hb, chunk)) continue;
+                            for (size_t i = 0; i + 8 <= chunk && nowners < 8; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, hb + i, 8);
+                                if (value != container) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= container && at < container + 0x200) continue;
+                                for (unsigned back = 0; back <= 0x80; back += 8) {
+                                    unsigned long vt = read_u64(pid, at - back);
+                                    if (vt >= image && vt < image + IMAGE_SIZE) {
+                                        owners[nowners++] = at - back;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hf) fclose(hf);
+                    free(hb);
+                    fprintf(stderr, "holdname s%d n %d", s, nowners);
+                    for (int o = 0; o < nowners; o++) {
+                        unsigned long queue[80];
+                        int depthq[80];
+                        unsigned long seenq[80];
+                        int qh = 0, qt = 0, ns = 0;
+                        queue[qt] = owners[o];
+                        depthq[qt++] = 0;
+                        while (qh < qt && ns < 60) {
+                            unsigned long cur = queue[qh];
+                            int d = depthq[qh++];
+                            int already = 0;
+                            for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                            if (already) continue;
+                            seenq[ns++] = cur;
+                            char nm[96];
+                            if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " %s d%d", nm, d);
+                            }
+                            for (unsigned off = 0; off <= 0xC0; off += 8) {
+                                unsigned long p = read_u64(pid, cur + off);
+                                if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                                    for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " %s d%d", nm, d);
+                                }
+                                for (int t = 0; t < index_count; t++) {
+                                    if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s d%d", tabs[t].name, d);
+                                    if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s d%d", tabs[t].name, d);
+                                }
+                            }
+                            if (d >= 4) continue;
+                            for (unsigned off = 0; off <= 0x100; off += 8) {
+                                unsigned long next = read_u64(pid, cur + off);
+                                if (!heap_ptr(next) || in_image(image, next) || qt >= 80) continue;
+                                unsigned long vt = read_u64(pid, next);
+                                if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                                queue[qt] = next;
+                                depthq[qt++] = d + 1;
+                            }
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (view) {
+                    fprintf(stderr, "viewfields s%d", s);
+                    for (unsigned off = 0; off <= 0x300; off += 4) {
+                        uint32_t v = read_u32(pid, view + off);
+                        if (v > 0 && v < 14) fprintf(stderr, " %x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n");
+                    for (unsigned off = 0; off <= 0x300; off += 8) {
+                        unsigned long p = read_u64(pid, view + off);
+                        if (!heap_ptr(p) || in_image(image, p)) continue;
+                        unsigned long vt = read_u64(pid, p);
+                        if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                        fprintf(stderr, "viewchild s%d +%x", s, off);
+                        for (unsigned o2 = 0; o2 <= 0x80; o2 += 4) {
+                            uint32_t v = read_u32(pid, p + o2);
+                            if (v > 0 && v < 14) fprintf(stderr, " %x:%u", o2, v);
+                        }
+                        char nm[96];
+                        if (read_wstring(pid, p, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", nm);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+                if (read_u32(pid, container + 0x190) > 0 && read_u32(pid, container + 0x190) < 200) {
+                    unsigned long owners[12];
+                    int nowners = 0;
+                    FILE *hf = fopen(path, "r");
+                    unsigned char *hb = malloc(1 << 20);
+                    char hl[1024];
+                    while (hf && hb && nowners < 12 && fgets(hl, sizeof(hl), hf)) {
+                        if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && nowners < 12; off += (1 << 20) - 8) {
+                            size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, hb, chunk)) continue;
+                            for (size_t i = 0; i + 8 <= chunk && nowners < 12; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, hb + i, 8);
+                                if (value != container) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= container && at < container + 0x200) continue;
+                                for (unsigned back = 0; back <= 0x80; back += 8) {
+                                    unsigned long vt = read_u64(pid, at - back);
+                                    if (vt >= image && vt < image + IMAGE_SIZE) {
+                                        owners[nowners++] = at - back;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hf) fclose(hf);
+                    fprintf(stderr, "ownerarr s%d n %d\n", s, nowners);
+                    FILE *pf = fopen(path, "r");
+                    char pl[1024];
+                    int ph = 0;
+                    while (pf && hb && ph < 16 && fgets(pl, sizeof(pl), pf)) {
+                        if (strstr(pl, "/") || strstr(pl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(pl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && ph < 16; off += (1 << 20) - 8) {
+                            size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, hb, chunk)) continue;
+                            for (size_t i = 0; i + 8 <= chunk && ph < 16; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, hb + i, 8);
+                                int which = -1;
+                                for (int o = 0; o < nowners; o++) if (value == owners[o]) which = o;
+                                if (which < 0) continue;
+                                unsigned long at = a + off + i;
+                                unsigned long vt = read_u64(pid, owners[which]);
+                                int same = 0;
+                                int idx = 0;
+                                unsigned long start = at;
+                                for (int back = 0; back < 20; back++) {
+                                    unsigned long prev = read_u64(pid, start - 8);
+                                    if (!heap_ptr(prev)) break;
+                                    unsigned long pvt = read_u64(pid, prev);
+                                    if (pvt != vt && prev != 0) break;
+                                    start -= 8;
+                                    idx++;
+                                }
+                                for (int d = -2; d <= 16; d++) {
+                                    unsigned long p = read_u64(pid, at + d * 8);
+                                    if (!heap_ptr(p)) continue;
+                                    if (read_u64(pid, p) == vt) same++;
+                                }
+                                if (same < 2) continue;
+                                ph++;
+                                fprintf(stderr, "ownerlist s%d o%d idx %d same %d vt %lx", s, which, idx, same, vt >= image && vt < image + IMAGE_SIZE ? vt - image : 0);
+                                for (int d = 0; d < 16; d++) {
+                                    unsigned long p = read_u64(pid, start + (unsigned)d * 8);
+                                    if (!heap_ptr(p)) { fprintf(stderr, " %d:0", d); continue; }
+                                    fprintf(stderr, " %d", d);
+                                    for (unsigned o2 = 0; o2 <= 0x180; o2 += 8) {
+                                        unsigned long q = read_u64(pid, p + o2);
+                                        uint32_t gw = heap_ptr(q) ? read_u32(pid, q + GRID_W_OFF) : 0;
+                                        uint32_t gh = heap_ptr(q) ? read_u32(pid, q + GRID_H_OFF) : 0;
+                                        if (gw == 12 && gh >= 5 && gh <= 16) fprintf(stderr, ":%ux%u/%u", gw, gh, read_u32(pid, q + 0x190));
+                                        for (int u = 0; u < seen_count; u++) if (q == seen_containers[u]) fprintf(stderr, ":s%d", u);
+                                    }
+                                }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                    }
+                    if (pf) fclose(pf);
+                    free(hb);
+                    fprintf(stderr, "ownerlists s%d %d\n", s, ph);
+                }
+                if (read_u32(pid, container + 0x190) > 0) {
+                    fprintf(stderr, "pagesmall s%d %ux%u kind %u", s, read_u32(pid, container + GRID_W_OFF), read_u32(pid, container + GRID_H_OFF), read_u32(pid, container + 0x1e8));
+                    for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                        uint32_t v = read_u32(pid, container + off);
+                        if (v < 14) fprintf(stderr, " %x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (read_u32(pid, container + 0x190) > 0) {
+                    fprintf(stderr, "boxname s%d", s);
+                    unsigned char blob[0x400];
+                    if (read_mem(pid, container, blob, sizeof(blob))) {
+                        for (int t = 0; t < index_count; t++) {
+                            size_t len = strlen(tabs[t].name);
+                            unsigned char pat[48];
+                            for (size_t c = 0; c < len; c++) {
+                                pat[c * 2] = (unsigned char)tabs[t].name[c];
+                                pat[c * 2 + 1] = 0;
+                            }
+                            if (memmem(blob, sizeof(blob), pat, len * 2)) fprintf(stderr, " %s", tabs[t].name);
+                        }
+                    }
+                    for (unsigned off = 0; off <= 0x200; off += 8) {
+                        unsigned long child = read_u64(pid, container + off);
+                        if (!heap_ptr(child) || in_image(image, child)) continue;
+                        unsigned char cblob[0x200];
+                        if (!read_mem(pid, child, cblob, sizeof(cblob))) continue;
+                        for (int t = 0; t < index_count; t++) {
+                            size_t len = strlen(tabs[t].name);
+                            unsigned char pat[48];
+                            for (size_t c = 0; c < len; c++) {
+                                pat[c * 2] = (unsigned char)tabs[t].name[c];
+                                pat[c * 2 + 1] = 0;
+                            }
+                            if (memmem(cblob, sizeof(cblob), pat, len * 2)) fprintf(stderr, " %s+%x", tabs[t].name, off);
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (view && read_u32(pid, container + 0x190) > 0) {
+                    unsigned long queue[128];
+                    int depthq[128];
+                    unsigned long seenq[128];
+                    int qh = 0, qt = 0, ns = 0;
+                    queue[qt] = view;
+                    depthq[qt++] = 0;
+                    fprintf(stderr, "rawname s%d", s);
+                    while (qh < qt && ns < 100) {
+                        unsigned long cur = queue[qh];
+                        int d = depthq[qh++];
+                        int already = 0;
+                        for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                        if (already) continue;
+                        seenq[ns++] = cur;
+                        unsigned char blob[0x200];
+                        if (read_mem(pid, cur, blob, sizeof(blob))) {
+                            for (int t = 0; t < index_count; t++) {
+                                size_t len = strlen(tabs[t].name);
+                                if (len < 3) continue;
+                                unsigned char pat[48];
+                                for (size_t c = 0; c < len; c++) {
+                                    pat[c * 2] = (unsigned char)tabs[t].name[c];
+                                    pat[c * 2 + 1] = 0;
+                                }
+                                unsigned char *hit = memmem(blob, sizeof(blob), pat, len * 2);
+                                if (!hit) continue;
+                                size_t at = (size_t)(hit - blob);
+                                int before_ok = at < 2 || blob[at - 2] == 0;
+                                int after_ok = at + len * 2 + 1 < sizeof(blob) && blob[at + len * 2] == 0 && blob[at + len * 2 + 1] == 0;
+                                if (before_ok && after_ok) fprintf(stderr, " %s d%d", tabs[t].name, d);
+                            }
+                        }
+                        if (d >= 4) continue;
+                        for (unsigned off = 0; off <= 0x180; off += 8) {
+                            unsigned long next = read_u64(pid, cur + off);
+                            if (!heap_ptr(next) || in_image(image, next) || qt >= 128) continue;
+                            queue[qt] = next;
+                            depthq[qt++] = d + 1;
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (read_u32(pid, container + 0x190) > 0 && views == 0) {
+                    FILE *hf = fopen(path, "r");
+                    unsigned char *hb = malloc(1 << 20);
+                    char hl[1024];
+                    int hh = 0;
+                    fprintf(stderr, "holdwalk s%d", s);
+                    while (hf && hb && hh < 12 && fgets(hl, sizeof(hl), hf)) {
+                        if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && hh < 12; off += (1 << 20) - 8) {
+                            size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, hb, chunk)) continue;
+                            for (size_t i = 0; i + 8 <= chunk && hh < 12; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, hb + i, 8);
+                                if (value != container) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= container && at < container + 0x200) continue;
+                                hh++;
+                                for (int d = -0x100; d <= 0x100; d += 8) {
+                                    unsigned long p = read_u64(pid, at + d);
+                                    char nm[96];
+                                    if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", nm);
+                                    }
+                                    if (read_wstring(pid, at + d, nm, sizeof(nm))) {
+                                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " inline %s", nm);
+                                    }
+                                    for (int t = 0; t < index_count; t++) {
+                                        if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                        if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                        unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                                        if (widget && p == widget) fprintf(stderr, " wid %s", tabs[t].name);
+                                        unsigned long first = read_u64(pid, tabs[t].record);
+                                        if (heap_ptr(first) && p == first) fprintf(stderr, " nameptr %s", tabs[t].name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hf) fclose(hf);
+                    free(hb);
+                    fprintf(stderr, " holders %d\n", hh);
+                    {
+                        unsigned long owners[16];
+                        int nowners = 0;
+                        FILE *of = fopen(path, "r");
+                        unsigned char *ob = malloc(1 << 20);
+                        char ol[1024];
+                        while (of && ob && nowners < 16 && fgets(ol, sizeof(ol), of)) {
+                            if (strstr(ol, "/") || strstr(ol, "[")) continue;
+                            unsigned long a = 0, baddr = 0;
+                            char perms[8];
+                            if (sscanf(ol, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                            unsigned long size = baddr - a;
+                            if (size < 0x10000 || size > 0x40000000UL) continue;
+                            for (unsigned long off = 0; off < size && nowners < 16; off += (1 << 20) - 8) {
+                                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                if (!read_mem(pid, a + off, ob, chunk)) continue;
+                                for (size_t i = 0; i + 8 <= chunk && nowners < 16; i += 8) {
+                                    unsigned long value = 0;
+                                    memcpy(&value, ob + i, 8);
+                                    if (value != container) continue;
+                                    unsigned long at = a + off + i;
+                                    if (at >= container && at < container + 0x200) continue;
+                                    for (unsigned back = 0; back <= 0x80; back += 8) {
+                                        unsigned long vt = read_u64(pid, at - back);
+                                        if (vt >= image && vt < image + IMAGE_SIZE) {
+                                            owners[nowners++] = at - back;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (of) fclose(of);
+                        free(ob);
+                        fprintf(stderr, "ownlink s%d n %d", s, nowners);
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long roots[4] = {
+                                tabs[t].record,
+                                tabs[t].inv,
+                                tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0,
+                                tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0
+                            };
+                            for (int r = 0; r < 4; r++) {
+                                if (r == 0 && !tabs[t].record) continue;
+                                if (r != 0 && !heap_ptr(roots[r])) continue;
+                                unsigned span = r == 0 ? 0xB0 : 0x400;
+                                for (unsigned off = 0; off < span; off += 8) {
+                                    unsigned long v = read_u64(pid, roots[r] + off);
+                                    for (int o = 0; o < nowners; o++) if (v == owners[o]) fprintf(stderr, " %s r%d +%x", tabs[t].name, r, off);
+                                    if (!heap_ptr(v) || in_image(image, v)) continue;
+                                    for (unsigned o2 = 0; o2 < 0x180; o2 += 8) {
+                                        unsigned long w = read_u64(pid, v + o2);
+                                        for (int o = 0; o < nowners; o++) if (w == owners[o]) fprintf(stderr, " %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                                    }
+                                }
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+                if (read_u32(pid, container + 0x190) > 0) {
+                    fprintf(stderr, "idmatch s%d", s);
+                    for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                        uint32_t id = read_u32(pid, container + off);
+                        if (id < 16 || id == 957 || id == 958 || id > 1000000) continue;
+                        int owners = 0;
+                        int owner = -1;
+                        unsigned owner_off = 0;
+                        int owner_root = -1;
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long roots[3] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0};
+                            int hit = 0;
+                            for (int r = 0; r < 3; r++) {
+                                if (r == 0 && !tabs[t].record) continue;
+                                if (r != 0 && !heap_ptr(roots[r])) continue;
+                                unsigned span = r == 0 ? 0xB0 : 0x300;
+                                for (unsigned o2 = 0; o2 < span; o2 += 4) {
+                                    if (read_u32(pid, roots[r] + o2) == id) {
+                                        hit = 1;
+                                        owner_off = o2;
+                                        owner_root = r;
+                                    }
+                                }
+                            }
+                            if (hit) { owners++; owner = t; }
+                        }
+                        if (owners == 1) fprintf(stderr, " %x:%u %s r%d +%x", off, id, tabs[owner].name, owner_root, owner_off);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                if (!view) continue;
+                unsigned long queue[160];
+                int depthq[160];
+                unsigned long seenq[160];
+                int qh = 0, qt = 0, ns = 0;
+                queue[qt] = view;
+                depthq[qt++] = 0;
+                fprintf(stderr, "viewwalk s%d", s);
+                while (qh < qt && ns < 140) {
+                    unsigned long cur = queue[qh];
+                    int d = depthq[qh++];
+                    int already = 0;
+                    for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                    if (already) continue;
+                    seenq[ns++] = cur;
+                    char nm[96];
+                    if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s d%d", nm, d);
+                    }
+                    for (unsigned off = 0; off <= 0x100; off += 8) {
+                        unsigned long p = read_u64(pid, cur + off);
+                        if (heap_ptr(p) && read_wstring(pid, p, nm, sizeof(nm))) {
+                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " pname %s d%d +%x", nm, d, off);
+                        }
+                        for (int t = 0; t < index_count; t++) {
+                            if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s d%d", tabs[t].name, d);
+                            if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s d%d", tabs[t].name, d);
+                        }
+                    }
+                    if (d >= 5) continue;
+                    for (unsigned off = 0; off <= 0x1C0; off += 8) {
+                        unsigned long next = read_u64(pid, cur + off);
+                        if (!heap_ptr(next) || in_image(image, next) || qt >= 160) continue;
+                        queue[qt] = next;
+                        depthq[qt++] = d + 1;
+                    }
+                }
+                fprintf(stderr, " nodes %d\n", ns);
+            }
+        }
+    }
+    fprintf(stderr, "sizes");
+    for (int b = 0; b < size_used; b++) fprintf(stderr, " %ux%u:%d", size_w[b], size_h[b], size_n[b]);
+    fprintf(stderr, "\n");
+    for (int c = 0; c < cand_n; c++) {
+        int probe_n = 0;
+        walk_inventory(pid, image, cand[c], 0, items, &probe_n, MAX_ITEMS);
+        fprintf(stderr, "cand %ux%u items %d map %d kind %u\n",
+                read_u32(pid, cand[c] + GRID_W_OFF), read_u32(pid, cand[c] + GRID_H_OFF), probe_n,
+                heap_ptr(read_u64(pid, cand[c] + MAP_OFF)), read_u32(pid, cand[c] + 0x1e8));
+        {
+            unsigned long queue[128];
+            int depthq[128];
+            unsigned long seenq[128];
+            int qh = 0, qt = 0, ns = 0;
+            queue[qt] = cand_view[c];
+            depthq[qt++] = 0;
+            queue[qt] = cand[c];
+            depthq[qt++] = 0;
+            fprintf(stderr, "candname");
+            while (qh < qt && ns < 120) {
+                unsigned long cur = queue[qh];
+                int d = depthq[qh++];
+                int already = 0;
+                for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                if (already) continue;
+                seenq[ns++] = cur;
+                char nm[96];
+                if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                    for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " %s d%d", nm, d);
+                }
+                for (int t = 0; t < index_count; t++) {
+                    if (cur == tabs[t].record || (tabs[t].inv && cur == tabs[t].inv)) fprintf(stderr, " hit %s d%d", tabs[t].name, d);
+                }
+                if (d >= 4) continue;
+                for (unsigned off = 0; off <= 0x180; off += 8) {
+                    unsigned long next = read_u64(pid, cur + off);
+                    if (!heap_ptr(next) || in_image(image, next) || qt >= 128) continue;
+                    queue[qt] = next;
+                    depthq[qt++] = d + 1;
+                }
+            }
+            fprintf(stderr, " nodes %d\n", ns);
+        }
+    }
+    if (0 && index_count >= 8) {
+        static const char *want[] = {"Trial&Trash", "Essences&Currency", "Individual Public"};
+        FILE *nf = fopen(path, "r");
+        unsigned char *nb = malloc(1 << 20);
+        char nl[1024];
+        int hits = 0;
+        while (nf && nb && hits < 24 && fgets(nl, sizeof(nl), nf)) {
+            if (strstr(nl, "/") || strstr(nl, "[")) continue;
+            unsigned long a = 0, baddr = 0;
+            char perms[8];
+            if (sscanf(nl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+            unsigned long size = baddr - a;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            for (unsigned long off = 0; off < size && hits < 24; off += (1 << 20) - 96) {
+                size_t wantn = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, a + off, nb, wantn)) continue;
+                for (int w = 0; w < 3 && hits < 24; w++) {
+                    size_t len = strlen(want[w]);
+                    unsigned char pat[48];
+                    for (size_t c = 0; c < len; c++) {
+                        pat[c * 2] = (unsigned char)want[w][c];
+                        pat[c * 2 + 1] = 0;
+                    }
+                    unsigned char *p = nb;
+                    while (hits < 24 && (p = memmem(p, nb + wantn - p, pat, len * 2)) != NULL) {
+                        unsigned long addr = a + off + (unsigned long)(p - nb);
+                        int sidebar = 0;
+                        for (int t = 0; t < index_count; t++) {
+                            if (addr >= tabs[t].record && addr < tabs[t].record + SIDEBAR_STRIDE) sidebar = 1;
+                            unsigned long first = read_u64(pid, tabs[t].record);
+                            if (heap_ptr(first) && addr >= first && addr < first + 64) sidebar = 1;
+                        }
+                        if (!sidebar) {
+                            hits++;
+                            fprintf(stderr, "copy %s pre", want[w]);
+                            for (int back = 0x20; back >= 0; back -= 4) fprintf(stderr, " %x", read_u32(pid, addr - (unsigned)back));
+                            fprintf(stderr, " |");
+                            for (unsigned back = 0; back <= 0x200; back += 8) {
+                                unsigned long vt = read_u64(pid, addr - back);
+                                if (vt < image || vt >= image + IMAGE_SIZE) continue;
+                                fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                unsigned long obj = addr - back;
+                                for (unsigned o2 = 0; o2 <= 0x200; o2 += 8) {
+                                    unsigned long v = read_u64(pid, obj + o2);
+                                    if (!heap_ptr(v) || in_image(image, v)) continue;
+                                    uint32_t gw = read_u32(pid, v + GRID_W_OFF);
+                                    uint32_t gh = read_u32(pid, v + GRID_H_OFF);
+                                    if (gw >= 5 && gw <= 24 && gh >= 2 && gh <= 24) fprintf(stderr, " g+%x %ux%u", o2, gw, gh);
+                                    for (int s = 0; s < seen_count; s++) if (v == seen_containers[s]) fprintf(stderr, " page+%x s%d", o2, s);
+                                }
+                                break;
+                            }
+                            for (int back = 0; back <= 0x40; back += 8) {
+                                unsigned long owner = addr - (unsigned)back;
+                                char nm[96];
+                                if (read_wstring(pid, owner, nm, sizeof(nm)) && strcmp(nm, want[w]) == 0) {
+                                    fprintf(stderr, " wstr-%x", back);
+                                    for (unsigned o2 = 0; o2 <= 0x80; o2 += 8) {
+                                        unsigned long v = read_u64(pid, owner + o2);
+                                        if (!heap_ptr(v)) continue;
+                                        uint32_t gw = read_u32(pid, v + GRID_W_OFF);
+                                        uint32_t gh = read_u32(pid, v + GRID_H_OFF);
+                                        if (gw > 0 && gw <= 24 && gh > 0 && gh <= 24) fprintf(stderr, " grid+%x %ux%u", o2, gw, gh);
+                                    }
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                        p += 2;
+                    }
+                }
+            }
+        }
+        if (nf) fclose(nf);
+        free(nb);
+        fprintf(stderr, "copies extra %d\n", hits);
+        {
+            unsigned long names_at[8];
+            int nnames = 0;
+            FILE *sf = fopen(path, "r");
+            unsigned char *sb = malloc(1 << 20);
+            char sl[1024];
+            const char *wantn = "Essences&Currency";
+            size_t len = strlen(wantn);
+            unsigned char pat[48];
+            for (size_t c = 0; c < len; c++) {
+                pat[c * 2] = (unsigned char)wantn[c];
+                pat[c * 2 + 1] = 0;
+            }
+            while (sf && sb && nnames < 8 && fgets(sl, sizeof(sl), sf)) {
+                if (strstr(sl, "/") || strstr(sl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(sl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && nnames < 8; off += (1 << 20) - 96) {
+                    size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, sb, chunk)) continue;
+                    unsigned char *p = sb;
+                    while (nnames < 8 && (p = memmem(p, sb + chunk - p, pat, len * 2)) != NULL) {
+                        unsigned long addr = a + off + (unsigned long)(p - sb);
+                        int sidebar = 0;
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long first = read_u64(pid, tabs[t].record);
+                            if (heap_ptr(first) && addr >= first && addr < first + 64) sidebar = 1;
+                        }
+                        if (!sidebar) names_at[nnames++] = addr;
+                        p += 2;
+                    }
+                }
+            }
+            if (sf) fclose(sf);
+            fprintf(stderr, "nameaddrs %d\n", nnames);
+            FILE *hf = fopen(path, "r");
+            char hl[1024];
+            int hh = 0;
+            while (hf && sb && hh < 24 && fgets(hl, sizeof(hl), hf)) {
+                if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size && hh < 24; off += (1 << 20) - 8) {
+                    size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, sb, chunk)) continue;
+                    for (size_t i = 0; i + 8 <= chunk && hh < 24; i += 8) {
+                        unsigned long value = 0;
+                        memcpy(&value, sb + i, 8);
+                        int which = -1;
+                        for (int n = 0; n < nnames; n++) if (value == names_at[n]) which = n;
+                        if (which < 0) continue;
+                        unsigned long at = a + off + i;
+                        hh++;
+                        fprintf(stderr, "namehold %d", which);
+                        unsigned long obj = 0;
+                        for (unsigned back = 0; back <= 0x40; back += 8) {
+                            unsigned long vt = read_u64(pid, at - back);
+                            if (vt >= image && vt < image + IMAGE_SIZE) {
+                                fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                obj = at - back;
+                                break;
+                            }
+                        }
+                        char nm[96];
+                        if (read_wstring(pid, at, nm, sizeof(nm))) fprintf(stderr, " self");
+                        if (at >= 0x10 && read_wstring(pid, at - 0x10, nm, sizeof(nm))) fprintf(stderr, " wstr-10 %s", nm);
+                        for (unsigned o2 = 0; o2 <= 0x100; o2 += 8) {
+                            unsigned long baseobj = obj ? obj : (at > 0x40 ? at - 0x40 : at);
+                            unsigned long v = read_u64(pid, baseobj + o2);
+                            if (!heap_ptr(v) || in_image(image, v)) continue;
+                            uint32_t gw = read_u32(pid, v + GRID_W_OFF);
+                            uint32_t gh = read_u32(pid, v + GRID_H_OFF);
+                            if (gw >= 5 && gw <= 24 && gh >= 2 && gh <= 24) fprintf(stderr, " g+%x %ux%u", o2, gw, gh);
+                            if (read_wstring(pid, v, nm, sizeof(nm))) {
+                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name+%x %s", o2, nm);
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+            }
+            if (hf) fclose(hf);
+            free(sb);
+            fprintf(stderr, "nameholds %d\n", hh);
+        }
+        if (seen_count > 0) {
+            unsigned long bag = 0;
+            for (int s = 0; s < seen_count; s++) {
+                if (read_u32(pid, seen_containers[s] + GRID_W_OFF) == 12 && read_u32(pid, seen_containers[s] + GRID_H_OFF) == 5) bag = seen_containers[s];
+            }
+            fprintf(stderr, "bag %d\n", bag ? 1 : 0);
+            if (bag) {
+                FILE *bf = fopen(path, "r");
+                unsigned char *bb = malloc(1 << 20);
+                char bl[1024];
+                int bh = 0;
+                while (bf && bb && bh < 16 && fgets(bl, sizeof(bl), bf)) {
+                    if (strstr(bl, "/") || strstr(bl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(bl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && bh < 16; off += (1 << 20) - 8) {
+                        size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, bb, chunk)) continue;
+                        for (size_t i = 0; i + 8 <= chunk && bh < 16; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, bb + i, 8);
+                            if (value != bag) continue;
+                            unsigned long at = a + off + i;
+                            if (at >= bag && at < bag + 0x200) continue;
+                            bh++;
+                            fprintf(stderr, "baghold");
+                            for (int d = -8; d <= 16; d++) {
+                                unsigned long p = read_u64(pid, at + d * 8);
+                                if (!heap_ptr(p)) continue;
+                                uint32_t gw = read_u32(pid, p + GRID_W_OFF);
+                                uint32_t gh = read_u32(pid, p + GRID_H_OFF);
+                                if (gw > 0 && gw <= 24 && gh > 0 && gh <= 24) fprintf(stderr, " [%d]%ux%u", d, gw, gh);
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                }
+                if (bf) fclose(bf);
+                free(bb);
+                fprintf(stderr, "bagholds %d\n", bh);
+            }
+        }
+        if (0) {
+            FILE *gf = fopen(path, "r");
+            unsigned char *gb = malloc(1 << 20);
+            char gl[1024];
+            int found = 0;
+            int shown = 0;
+            unsigned long dim_boxes[16];
+            int dim_n = 0;
+            while (gf && gb && fgets(gl, sizeof(gl), gf)) {
+                if (strstr(gl, "/") || strstr(gl, "[")) continue;
+                unsigned long a = 0, baddr = 0;
+                char perms[8];
+                if (sscanf(gl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                unsigned long size = baddr - a;
+                if (size < 0x10000 || size > 0x40000000UL) continue;
+                for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+                    size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                    if (!read_mem(pid, a + off, gb, chunk)) continue;
+                    for (size_t i = 0; i + 8 <= chunk; i += 4) {
+                        uint32_t gw = 0, gh = 0;
+                        memcpy(&gw, gb + i, 4);
+                        memcpy(&gh, gb + i + 4, 4);
+                        if (gw < 8 || gw > 16 || gh < 8 || gh > 16) continue;
+                        unsigned long container = a + off + i - GRID_W_OFF;
+                        unsigned long sentinel = read_u64(pid, container + MAP_OFF);
+                        if (!heap_ptr(sentinel)) continue;
+                        unsigned long root = read_u64(pid, sentinel + 8);
+                        if (!heap_ptr(root)) continue;
+                        int probe_n = 0;
+                        walk_inventory(pid, image, container, 0, items, &probe_n, MAX_ITEMS);
+                        if (probe_n <= 0) continue;
+                        found++;
+                        if (dim_n < 16) dim_boxes[dim_n++] = container;
+                        if (shown < 16) {
+                            fprintf(stderr, "dim %ux%u items %d kind %u count %u\n", gw, gh, probe_n, read_u32(pid, container + 0x1e8), read_u32(pid, container + 0x190));
+                            shown++;
+                        }
+                    }
+                }
+            }
+            if (gf) fclose(gf);
+            free(gb);
+            fprintf(stderr, "dims %d\n", found);
+            for (int t = 0; t < index_count; t++) {
+                unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                int same = 0;
+                for (int u = 0; u < index_count; u++) {
+                    unsigned long other = tabs[u].record ? read_u64(pid, tabs[u].record + 0xA8) : 0;
+                    if (other && other == button) same++;
+                }
+                fprintf(stderr, "button %s %d same %d vt %d\n", tabs[t].name, button ? 1 : 0, same, button && in_image(image, read_u64(pid, button)));
+            }
+            for (int d = 0; d < dim_n; d++) {
+                unsigned long container = dim_boxes[d];
+                fprintf(stderr, "dimtab %d", d);
+                for (int t = 0; t < index_count; t++) {
+                    unsigned long roots[4] = {
+                        tabs[t].record,
+                        tabs[t].inv,
+                        tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0,
+                        tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0
+                    };
+                    for (int r = 0; r < 4; r++) {
+                        if (r != 0 && !heap_ptr(roots[r])) continue;
+                        if (r == 0 && !tabs[t].record) continue;
+                        unsigned span = r == 0 ? 0xB0 : 0x400;
+                        for (unsigned off = 0; off < span; off += 8) {
+                            unsigned long v = read_u64(pid, roots[r] + off);
+                            if (v == container) fprintf(stderr, " %s r%d +%x", tabs[t].name, r, off);
+                            if (!heap_ptr(v) || in_image(image, v)) continue;
+                            for (unsigned o2 = 0; o2 < 0x200; o2 += 8) {
+                                if (read_u64(pid, v + o2) == container) fprintf(stderr, " %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                            }
+                        }
+                    }
+                }
+                fprintf(stderr, "\n");
+                int views = 0;
+                for (int c = 0; c < cand_n; c++) if (cand[c] == container) views++;
+                fprintf(stderr, "dimview %d candmatch %d\n", d, views);
+                FILE *hf = fopen(path, "r");
+                unsigned char *hb = malloc(1 << 20);
+                char hl[1024];
+                int hh = 0;
+                while (hf && hb && hh < 20 && fgets(hl, sizeof(hl), hf)) {
+                    if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                    unsigned long a = 0, baddr = 0;
+                    char perms[8];
+                    if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                    unsigned long size = baddr - a;
+                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                    for (unsigned long off = 0; off < size && hh < 20; off += (1 << 20) - 8) {
+                        size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                        if (!read_mem(pid, a + off, hb, chunk)) continue;
+                        for (size_t i = 0; i + 8 <= chunk && hh < 20; i += 8) {
+                            unsigned long value = 0;
+                            memcpy(&value, hb + i, 8);
+                            if (value != container) continue;
+                            unsigned long at = a + off + i;
+                            if (at >= container && at < container + 0x200) continue;
+                            hh++;
+                            fprintf(stderr, "dimhold %d", d);
+                            for (int back = -0x40; back <= 0x40; back += 8) {
+                                unsigned long p = read_u64(pid, at + back);
+                                for (int t = 0; t < index_count; t++) {
+                                    if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                    if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                    unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                                    if (widget && p == widget) fprintf(stderr, " wid %s", tabs[t].name);
+                                    unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                                    if (button && p == button) fprintf(stderr, " btn %s", tabs[t].name);
+                                }
+                                if (!heap_ptr(p) || in_image(image, p)) continue;
+                                char nm[96];
+                                if (read_wstring(pid, p, nm, sizeof(nm))) {
+                                    for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                                }
+                            }
+                            unsigned long holder_obj = 0;
+                            for (unsigned back = 0; back <= 0x60; back += 8) {
+                                unsigned long vt = read_u64(pid, at - back);
+                                if (vt >= image && vt < image + IMAGE_SIZE) {
+                                    fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                    holder_obj = at - back;
+                                    break;
+                                }
+                            }
+                            if (holder_obj && hh <= 6) {
+                                unsigned long queue[96];
+                                int depthq[96];
+                                unsigned long seenq[96];
+                                int qh = 0, qt = 0, ns = 0;
+                                queue[qt] = holder_obj;
+                                depthq[qt++] = 0;
+                                while (qh < qt && ns < 80) {
+                                    unsigned long cur = queue[qh];
+                                    int depth = depthq[qh++];
+                                    int already = 0;
+                                    for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                                    if (already) continue;
+                                    seenq[ns++] = cur;
+                                    char nm[96];
+                                    if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                                        for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " walk %s d%d", tabs[t].name, depth);
+                                    }
+                                    for (int t = 0; t < index_count; t++) {
+                                        if (cur == tabs[t].record || (tabs[t].inv && cur == tabs[t].inv)) fprintf(stderr, " walkhit %s d%d", tabs[t].name, depth);
+                                    }
+                                    if (depth >= 5) continue;
+                                    for (unsigned o2 = 0; o2 <= 0x120; o2 += 8) {
+                                        unsigned long next = read_u64(pid, cur + o2);
+                                        if (!heap_ptr(next) || in_image(image, next) || qt >= 96) continue;
+                                        unsigned long nvt = read_u64(pid, next);
+                                        if (nvt < image || nvt >= image + IMAGE_SIZE) continue;
+                                        queue[qt] = next;
+                                        depthq[qt++] = depth + 1;
+                                    }
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                }
+                if (hf) fclose(hf);
+                free(hb);
+                fprintf(stderr, "dimholds %d %d\n", d, hh);
+                {
+                    FILE *bf = fopen(path, "r");
+                    unsigned char *bb = malloc(1 << 20);
+                    char bl[1024];
+                    int hits[MAX_TABS];
+                    memset(hits, 0, sizeof(hits));
+                    int scanned = 0;
+                    while (bf && bb && scanned < 80 && fgets(bl, sizeof(bl), bf)) {
+                        if (strstr(bl, "/") || strstr(bl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(bl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && scanned < 80; off += (1 << 20) - 8) {
+                            size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, bb, chunk)) continue;
+                            for (size_t i = 0; i + 8 <= chunk && scanned < 80; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, bb + i, 8);
+                                if (value != container) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= container && at < container + 0x200) continue;
+                                scanned++;
+                                for (int dist = -0x80; dist <= 0x80; dist += 8) {
+                                    unsigned long p = read_u64(pid, at + dist);
+                                    if (!p) continue;
+                                    for (int t = 0; t < index_count; t++) {
+                                        unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                                        unsigned long widget = tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0;
+                                        if (button && p == button) {
+                                            hits[t]++;
+                                            fprintf(stderr, "btnnear %d %s dist %d\n", d, tabs[t].name, dist);
+                                        }
+                                        if (widget && p == widget) fprintf(stderr, "widnear %d %s dist %d\n", d, tabs[t].name, dist);
+                                        if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, "invnear %d %s dist %d\n", d, tabs[t].name, dist);
+                                        if (tabs[t].record && p == tabs[t].record) fprintf(stderr, "recnear %d %s dist %d\n", d, tabs[t].name, dist);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (bf) fclose(bf);
+                    free(bb);
+                    fprintf(stderr, "holdfields %d", d);
+                    {
+                        FILE *ff = fopen(path, "r");
+                        unsigned char *fb = malloc(1 << 20);
+                        char fl[1024];
+                        int fh = 0;
+                        while (ff && fb && fh < 4 && fgets(fl, sizeof(fl), ff)) {
+                            if (strstr(fl, "/") || strstr(fl, "[")) continue;
+                            unsigned long a = 0, baddr = 0;
+                            char perms[8];
+                            if (sscanf(fl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                            if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                            unsigned long size = baddr - a;
+                            if (size < 0x10000 || size > 0x40000000UL) continue;
+                            for (unsigned long off = 0; off < size && fh < 4; off += (1 << 20) - 8) {
+                                size_t chunk = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                if (!read_mem(pid, a + off, fb, chunk)) continue;
+                                for (size_t i = 0; i + 8 <= chunk && fh < 4; i += 8) {
+                                    unsigned long value = 0;
+                                    memcpy(&value, fb + i, 8);
+                                    if (value != container) continue;
+                                    unsigned long at = a + off + i;
+                                    if (at >= container && at < container + 0x200) continue;
+                                    unsigned long obj = 0;
+                                    unsigned long vt = 0;
+                                    for (unsigned back = 0; back <= 0x60; back += 8) {
+                                        unsigned long candvt = read_u64(pid, at - back);
+                                        if (candvt >= image && candvt < image + IMAGE_SIZE) {
+                                            obj = at - back;
+                                            vt = candvt - image;
+                                            break;
+                                        }
+                                    }
+                                    if (!obj || vt != 0x3939d38) continue;
+                                    fh++;
+                                    fprintf(stderr, " vt");
+                                    for (unsigned o2 = 0; o2 <= 0x80; o2 += 4) {
+                                        uint32_t v = read_u32(pid, obj + o2);
+                                        if (v > 0 && v < 64) fprintf(stderr, " %x:%u", o2, v);
+                                    }
+                                }
+                            }
+                        }
+                        if (ff) fclose(ff);
+                        free(fb);
+                    }
+                    fprintf(stderr, "\n");
+                    fprintf(stderr, "btnscore %d", d);
+                    for (int t = 0; t < index_count; t++) if (hits[t]) fprintf(stderr, " %s:%d", tabs[t].name, hits[t]);
+                    fprintf(stderr, " holders %d\n", scanned);
+                }
+            }
+        }
+    }
+    assign_real:
     if (index_count >= 8) {
         int nitems = 0;
         int chosen[MAX_TABS];
@@ -2414,16 +7387,651 @@ static int decode_stash(pid_t pid, unsigned long image) {
             chosen_views[i] = -1;
         }
         for (int s = 0; s < seen_count; s++) {
+            if (heap_ptr(seen_view_at[s]) && read_u64(pid, seen_view_at[s]) == image + ITEM_VIEW_RVA) {
+                unsigned long live = read_u64(pid, seen_view_at[s] + VIEW_CONTAINER_OFF);
+                if (heap_ptr(live)) seen_containers[s] = live;
+            }
             int width = 0;
             int height = 0;
             int known_grid = wide_grid(pid, seen_containers[s], &width, &height);
             if (known_grid && ((width == 12 && height == 5) || (width == 5 && height == 2))) continue;
+            if (0) {
+                int probe_n = 0;
+                walk_inventory(pid, image, seen_containers[s], 0, items, &probe_n, MAX_ITEMS);
+                fprintf(stderr, "page %dx%d items %d views %d kind %u count %u\n", width, height, probe_n, seen_views[s], read_u32(pid, seen_containers[s] + 0x1e8), read_u32(pid, seen_containers[s] + 0x190));
+                if (probe_n == 0 && read_u32(pid, seen_containers[s] + 0x190) > 0 && read_u32(pid, seen_containers[s] + 0x190) < 200) {
+                    unsigned long container = seen_containers[s];
+                    unsigned long sentinel = read_u64(pid, container + MAP_OFF);
+                    unsigned long root = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+                    fprintf(stderr, "failwalk sent %d root %d", heap_ptr(sentinel), heap_ptr(root));
+                    unsigned long node = root;
+                    for (int guard = 0; guard < 256 && heap_ptr(node) && node != sentinel; guard++) {
+                        unsigned long left = read_u64(pid, node);
+                        if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                        node = left;
+                    }
+                    int nodes = 0, valued = 0, placed = 0, filled = 0;
+                    unsigned long visited[128];
+                    int seen_nodes = 0;
+                    while (heap_ptr(node) && node != sentinel && read_u8(pid, node + 0x19) == 0 && seen_nodes < 128) {
+                        int dup = 0;
+                        for (int z = 0; z < seen_nodes; z++) if (visited[z] == node) dup = 1;
+                        if (dup) break;
+                        visited[seen_nodes++] = node;
+                        nodes++;
+                        unsigned long value = read_u64(pid, node + 0x28);
+                        if (heap_ptr(value)) {
+                            valued++;
+                            unsigned long item_ptr = read_u64(pid, value);
+                            int x = (int)read_u32(pid, value + 8);
+                            int y = (int)read_u32(pid, value + 12);
+                            int x_end = (int)read_u32(pid, value + 16);
+                            int y_end = (int)read_u32(pid, value + 20);
+                            int w = x_end - x;
+                            int h = y_end - y;
+                            if (nodes <= 3) fprintf(stderr, " pos %d,%d %dx%d item %d", x, y, w, h, heap_ptr(item_ptr));
+                            if (x >= 0 && y >= 0 && w > 0 && h > 0 && heap_ptr(item_ptr)) {
+                                placed++;
+                                LiveItem tmp;
+                                if (fill_item(pid, image, item_ptr, x, y, w, h, 0, 0, &tmp)) filled++;
+                                else if (filled == 0 && placed <= 2) {
+                                    char pathbuf[80];
+                                    fprintf(stderr, " path %d", read_item_path(pid, item_ptr, pathbuf, sizeof(pathbuf)));
+                                }
+                            }
+                        }
+                        unsigned long right = read_u64(pid, node + 0x10);
+                        if (heap_ptr(right) && right != sentinel && read_u8(pid, right + 0x19) == 0) {
+                            node = right;
+                            for (int guard = 0; guard < 64; guard++) {
+                                unsigned long left = read_u64(pid, node);
+                                if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                                node = left;
+                            }
+                            continue;
+                        }
+                        int climbed = 0;
+                        for (;;) {
+                            unsigned long parent = read_u64(pid, node + 8);
+                            if (!heap_ptr(parent) || parent == sentinel) { climbed = 1; node = 0; break; }
+                            if (read_u64(pid, parent + 0x10) == node) { node = parent; continue; }
+                            node = parent;
+                            break;
+                        }
+                        if (climbed) break;
+                    }
+                    fprintf(stderr, " nodes %d valued %d placed %d filled %d\n", nodes, valued, placed, filled);
+                }
+                {
+                    int again = 0;
+                    walk_inventory(pid, image, seen_containers[s], 0, items, &again, MAX_ITEMS);
+                    fprintf(stderr, "rewalk %d\n", again);
+                    {
+                        unsigned long container = seen_containers[s];
+                        unsigned long sentinel = read_u64(pid, container + MAP_OFF);
+                        unsigned long root = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+                        fprintf(stderr, "map s%d sent %d root %d flag %u leftflag %u", s, heap_ptr(sentinel), heap_ptr(root), heap_ptr(root) ? read_u8(pid, root + 0x19) : 99, heap_ptr(root) ? read_u8(pid, read_u64(pid, root) + 0x19) : 99);
+                        unsigned long node = root;
+                        int steps = 0;
+                        int nodes = 0;
+                        int filled = 0;
+                        int valued = 0;
+                        int placed = 0;
+                        for (int guard = 0; guard < 256 && heap_ptr(node) && node != sentinel; guard++) {
+                            unsigned long left = read_u64(pid, node);
+                            if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                            node = left;
+                            steps++;
+                        }
+                        unsigned long visited[256];
+                        int seen_nodes = 0;
+                        while (heap_ptr(node) && node != sentinel && read_u8(pid, node + 0x19) == 0 && seen_nodes < 256) {
+                            int dup = 0;
+                            for (int z = 0; z < seen_nodes; z++) if (visited[z] == node) dup = 1;
+                            if (dup) break;
+                            visited[seen_nodes++] = node;
+                            nodes++;
+                            unsigned long value = read_u64(pid, node + 0x28);
+                            if (heap_ptr(value)) {
+                                valued++;
+                                unsigned long item_ptr = read_u64(pid, value);
+                                int x = (int)read_u32(pid, value + 8);
+                                int y = (int)read_u32(pid, value + 12);
+                                int x_end = (int)read_u32(pid, value + 16);
+                                int y_end = (int)read_u32(pid, value + 20);
+                                int w = x_end - x;
+                                int h = y_end - y;
+                                int width_now = (int)read_u32(pid, container + GRID_W_OFF);
+                                int height_now = (int)read_u32(pid, container + GRID_H_OFF);
+                                if (x >= 0 && y >= 0 && x < width_now && y < height_now && w > 0 && h > 0 && x + w <= width_now && y + h <= height_now && heap_ptr(item_ptr)) {
+                                    placed++;
+                                    LiveItem tmp;
+                                    if (fill_item(pid, image, item_ptr, x, y, w, h, 0, 0, &tmp)) filled++;
+                                } else if (nodes <= 2) {
+                                    fprintf(stderr, " pos %d,%d-%d,%d item %d", x, y, x_end, y_end, heap_ptr(item_ptr));
+                                }
+                            }
+                            unsigned long right = read_u64(pid, node + 0x10);
+                            if (heap_ptr(right) && right != sentinel && read_u8(pid, right + 0x19) == 0) {
+                                node = right;
+                                for (int guard = 0; guard < 64; guard++) {
+                                    unsigned long left = read_u64(pid, node);
+                                    if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                                    node = left;
+                                }
+                                continue;
+                            }
+                            int climbed = 0;
+                            for (;;) {
+                                unsigned long parent = read_u64(pid, node + 8);
+                                if (!heap_ptr(parent) || parent == sentinel) { climbed = 1; node = 0; break; }
+                                if (read_u64(pid, parent + 0x10) == node) {
+                                    node = parent;
+                                    continue;
+                                }
+                                node = parent;
+                                break;
+                            }
+                            if (climbed) break;
+                        }
+                        fprintf(stderr, " nodes %d valued %d placed %d filled %d steps %d\n", nodes, valued, placed, filled, steps);
+                    }
+                }
+                if (s == 0) {
+                    for (int t = 0; t < index_count; t++) {
+                        unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                        fprintf(stderr, "tabid %s", tabs[t].name);
+                        if (heap_ptr(tabs[t].inv)) {
+                            for (unsigned off = 0; off <= 0x180; off += 4) {
+                                uint32_t v = read_u32(pid, tabs[t].inv + off);
+                                if (v >= 2 && v < 5000 && v != 957 && v != 958) fprintf(stderr, " i%x:%u", off, v);
+                            }
+                        }
+                        for (unsigned off = 0; off < 0xB0; off += 4) {
+                            uint32_t v = read_u32(pid, tabs[t].record + off);
+                            if (v >= 2 && v < 5000) fprintf(stderr, " r%x:%u", off, v);
+                        }
+                        fprintf(stderr, "\n");
+                        fprintf(stderr, "kindptr %s %lx", tabs[t].name, tabs[t].kind_ptr);
+                        if (heap_ptr(tabs[t].kind_ptr) || (tabs[t].kind_ptr >= image && tabs[t].kind_ptr < image + IMAGE_SIZE)) {
+                            for (unsigned off = 0; off <= 0x40; off += 4) {
+                                uint32_t v = read_u32(pid, tabs[t].kind_ptr + off);
+                                if (v < 64) fprintf(stderr, " %x:%u", off, v);
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                        fprintf(stderr, "btn %s %d", tabs[t].name, heap_ptr(button));
+                        if (heap_ptr(button)) {
+                            for (unsigned off = 0; off <= 0x40; off += 4) {
+                                uint32_t v = read_u32(pid, button + off);
+                                if (v < 16) fprintf(stderr, " %x:%u", off, v);
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                    unsigned char mem[16][0x120];
+                    memset(mem, 0, sizeof(mem));
+                    int have = 0;
+                    for (int t = 0; t < index_count && t < 16; t++) {
+                        unsigned long button = tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0;
+                        if (heap_ptr(button) && read_mem(pid, button, mem[t], 0x120)) have++;
+                    }
+                    for (unsigned off = 0; off < 0x120; off++) {
+                        int best = 0;
+                        unsigned char mode = 0;
+                        for (int t = 0; t < index_count && t < 16; t++) {
+                            if (!heap_ptr(tabs[t].record) || !heap_ptr(read_u64(pid, tabs[t].record + 0xA8))) continue;
+                            int n = 0;
+                            for (int u = 0; u < index_count && u < 16; u++) {
+                                if (!heap_ptr(tabs[u].record) || !heap_ptr(read_u64(pid, tabs[u].record + 0xA8))) continue;
+                                if (mem[u][off] == mem[t][off]) n++;
+                            }
+                            if (n > best) { best = n; mode = mem[t][off]; }
+                        }
+                        if (best >= have - 1 && best > 0) {
+                            for (int t = 0; t < index_count && t < 16; t++) {
+                                if (!heap_ptr(tabs[t].record) || !heap_ptr(read_u64(pid, tabs[t].record + 0xA8))) continue;
+                                if (mem[t][off] != mode) fprintf(stderr, "btndiff %s +%02x %u vs %u\n", tabs[t].name, off, mem[t][off], mode);
+                            }
+                        }
+                    }
+                }
+                if (s == 0 || probe_n > 0) {
+                    unsigned long container = seen_containers[s];
+                    FILE *lf = fopen(path, "r");
+                    unsigned char *lb = malloc(1 << 20);
+                    char ll[1024];
+                    int lh = 0;
+                    while (lf && lb && lh < 6 && fgets(ll, sizeof(ll), lf)) {
+                        if (strstr(ll, "/") || strstr(ll, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(ll, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && lh < 6; off += (1 << 20) - 8) {
+                            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, lb, want)) continue;
+                            for (size_t i = 0; i + 8 <= want && lh < 6; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, lb + i, 8);
+                                if (value != container) continue;
+                                unsigned long at = a + off + i;
+                                unsigned long nextp = read_u64(pid, at + 0x18);
+                                unsigned long prevp = at >= 0x18 ? read_u64(pid, at - 0x18) : 0;
+                                int linked = 0;
+                                int next_page = -1;
+                                for (int p = 0; p < seen_count; p++) {
+                                    if (nextp == seen_containers[p] || prevp == seen_containers[p]) {
+                                        linked = 1;
+                                        if (nextp == seen_containers[p]) next_page = p;
+                                    }
+                                }
+                                if (!linked) continue;
+                                fprintf(stderr, "list s%d id %u next %d", s, read_u32(pid, at + 0x10), next_page);
+                                unsigned long second = read_u64(pid, at + 8);
+                                if (heap_ptr(second)) {
+                                    for (unsigned o2 = 0; o2 <= 0x120; o2 += 8) {
+                                        unsigned long v = read_u64(pid, second + o2);
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (tabs[t].inv && v == tabs[t].inv) fprintf(stderr, " inv %s", tabs[t].name);
+                                            if (tabs[t].record && v == tabs[t].record) fprintf(stderr, " rec %s", tabs[t].name);
+                                        }
+                                        char nm[96];
+                                        if (read_wstring(pid, second + o2, nm, sizeof(nm))) {
+                                            for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s", tabs[t].name);
+                                        }
+                                    }
+                                }
+                                fprintf(stderr, "\n");
+                                lh++;
+                            }
+                        }
+                    }
+                    if (lf) fclose(lf);
+                    free(lb);
+                    fprintf(stderr, "lists s%d %d\n", s, lh);
+                    fprintf(stderr, "ids s%d", s);
+                    for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                        uint32_t v = read_u32(pid, container + off);
+                        if (v >= 32 && v < 5000) fprintf(stderr, " %x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n");
+                    {
+                        uint32_t kind = read_u32(pid, container + 0x1e8);
+                        fprintf(stderr, "kindmatch s%d %u", s, kind);
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long roots[3] = {tabs[t].record, tabs[t].inv, tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0};
+                            for (int r = 0; r < 3; r++) {
+                                if (!heap_ptr(roots[r]) && r != 0) continue;
+                                if (r == 0 && !tabs[t].record) continue;
+                                unsigned span = r == 0 ? 0xB0 : 0x200;
+                                for (unsigned off = 0; off < span; off += 4) {
+                                    if (read_u32(pid, roots[r] + off) == kind) fprintf(stderr, " %s r%d +%x", tabs[t].name, r, off);
+                                }
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                    fprintf(stderr, "small s%d", s);
+                    for (unsigned off = 0; off <= 0x1F0; off += 4) {
+                        uint32_t v = read_u32(pid, container + off);
+                        if (v > 0 && v < 32) fprintf(stderr, " %x:%u", off, v);
+                    }
+                    fprintf(stderr, "\n");
+                    FILE *hf = fopen(path, "r");
+                    unsigned char *hb = malloc(1 << 20);
+                    char hl[1024];
+                    int hh = 0;
+                    int named = 0;
+                    while (hf && hb && hh < 24 && fgets(hl, sizeof(hl), hf)) {
+                        if (strstr(hl, "/") || strstr(hl, "[")) continue;
+                        unsigned long a = 0, baddr = 0;
+                        char perms[8];
+                        if (sscanf(hl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                        if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                        unsigned long size = baddr - a;
+                        if (size < 0x10000 || size > 0x40000000UL) continue;
+                        for (unsigned long off = 0; off < size && hh < 24; off += (1 << 20) - 8) {
+                            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                            if (!read_mem(pid, a + off, hb, want)) continue;
+                            for (size_t i = 0; i + 8 <= want && hh < 24; i += 8) {
+                                unsigned long value = 0;
+                                memcpy(&value, hb + i, 8);
+                                if (value != container) continue;
+                                unsigned long at = a + off + i;
+                                if (at >= container && at < container + 0x200) continue;
+                                hh++;
+                                for (int d = -0x80; d <= 0x80; d += 8) {
+                                    unsigned long p = read_u64(pid, at + d);
+                                    for (int t = 0; t < index_count; t++) {
+                                        if (tabs[t].record && p == tabs[t].record) {
+                                            fprintf(stderr, "holder rec %s s%d\n", tabs[t].name, s);
+                                            named++;
+                                        }
+                                        if (tabs[t].inv && p == tabs[t].inv) {
+                                            fprintf(stderr, "holder inv %s s%d\n", tabs[t].name, s);
+                                            named++;
+                                        }
+                                    }
+                                    if (!heap_ptr(p) || in_image(image, p)) continue;
+                                    char nm[96];
+                                    if (read_wstring(pid, p, nm, sizeof(nm))) {
+                                        for (int t = 0; t < index_count; t++) {
+                                            if (strcmp(nm, tabs[t].name) == 0) {
+                                                fprintf(stderr, "holder name %s s%d\n", tabs[t].name, s);
+                                                named++;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hf) fclose(hf);
+                    free(hb);
+                    fprintf(stderr, "holders s%d %d named %d\n", s, hh, named);
+                    {
+                        unsigned long queue[256];
+                        int depthq[256];
+                        unsigned long seenq[256];
+                        int qh = 0, qt = 0, ns = 0;
+                        queue[qt] = seen_view_at[s];
+                        depthq[qt++] = 0;
+                        queue[qt] = container;
+                        depthq[qt++] = 0;
+                        fprintf(stderr, "deep s%d", s);
+                        while (qh < qt && ns < 240) {
+                            unsigned long cur = queue[qh];
+                            int d = depthq[qh++];
+                            int already = 0;
+                            for (int z = 0; z < ns; z++) if (seenq[z] == cur) already = 1;
+                            if (already) continue;
+                            seenq[ns++] = cur;
+                            for (int t = 0; t < index_count; t++) {
+                                if (cur == tabs[t].record || (tabs[t].inv && cur == tabs[t].inv)) fprintf(stderr, " hit %s d%d", tabs[t].name, d);
+                            }
+                            char nm[96];
+                            if (read_wstring(pid, cur, nm, sizeof(nm))) {
+                                for (int t = 0; t < index_count; t++) if (strcmp(nm, tabs[t].name) == 0) fprintf(stderr, " name %s d%d", tabs[t].name, d);
+                            }
+                            if (d >= 6) continue;
+                            for (unsigned off = 0; off <= 0x180; off += 8) {
+                                unsigned long next = read_u64(pid, cur + off);
+                                if (!heap_ptr(next) || in_image(image, next) || qt >= 256) continue;
+                                queue[qt] = next;
+                                depthq[qt++] = d + 1;
+                            }
+                        }
+                        fprintf(stderr, " nodes %d\n", ns);
+                    }
+                    if (probe_n > 0 || height >= 11) {
+                        unsigned long item_ptrs[8];
+                        int nitems_here = 0;
+                        unsigned long sentinel = read_u64(pid, container + MAP_OFF);
+                        unsigned long root = heap_ptr(sentinel) ? read_u64(pid, sentinel + 8) : 0;
+                        unsigned long node = root;
+                        for (int guard = 0; guard < 256 && heap_ptr(node) && node != sentinel; guard++) {
+                            unsigned long left = read_u64(pid, node);
+                            if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                            node = left;
+                        }
+                        unsigned long visited[256];
+                        int seen_nodes = 0;
+                        while (heap_ptr(node) && node != sentinel && read_u8(pid, node + 0x19) == 0 && seen_nodes < 256 && nitems_here < 8) {
+                            int dup = 0;
+                            for (int z = 0; z < seen_nodes; z++) if (visited[z] == node) dup = 1;
+                            if (dup) break;
+                            visited[seen_nodes++] = node;
+                            unsigned long value = read_u64(pid, node + 0x28);
+                            unsigned long item_ptr = heap_ptr(value) ? read_u64(pid, value) : 0;
+                            if (heap_ptr(item_ptr)) item_ptrs[nitems_here++] = item_ptr;
+                            unsigned long right = read_u64(pid, node + 0x10);
+                            if (heap_ptr(right) && right != sentinel && read_u8(pid, right + 0x19) == 0) {
+                                node = right;
+                                for (int guard = 0; guard < 64; guard++) {
+                                    unsigned long left = read_u64(pid, node);
+                                    if (!heap_ptr(left) || left == sentinel || read_u8(pid, left + 0x19) != 0) break;
+                                    node = left;
+                                }
+                                continue;
+                            }
+                            int climbed = 0;
+                            for (;;) {
+                                unsigned long parent = read_u64(pid, node + 8);
+                                if (!heap_ptr(parent) || parent == sentinel) { climbed = 1; node = 0; break; }
+                                if (read_u64(pid, parent + 0x10) == node) {
+                                    node = parent;
+                                    continue;
+                                }
+                                node = parent;
+                                break;
+                            }
+                            if (climbed) break;
+                        }
+                        fprintf(stderr, "itemown s%d n %d", s, nitems_here);
+                        for (int t = 0; t < index_count; t++) {
+                            unsigned long roots[4] = {
+                                tabs[t].record,
+                                tabs[t].inv,
+                                tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0,
+                                tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0
+                            };
+                            unsigned spans[4] = {0xB0, 0x400, 0x200, 0x200};
+                            for (int r = 0; r < 4; r++) {
+                                if (r == 0 && !tabs[t].record) continue;
+                                if (r != 0 && !heap_ptr(roots[r])) continue;
+                                for (unsigned off = 0; off < spans[r]; off += 8) {
+                                    unsigned long v = read_u64(pid, roots[r] + off);
+                                    for (int k = 0; k < nitems_here; k++) {
+                                        if (v == item_ptrs[k]) fprintf(stderr, " %s r%d +%x", tabs[t].name, r, off);
+                                    }
+                                    if (!heap_ptr(v) || in_image(image, v)) continue;
+                                    for (unsigned o2 = 0; o2 < 0x80; o2 += 8) {
+                                        unsigned long w = read_u64(pid, v + o2);
+                                        for (int k = 0; k < nitems_here; k++) {
+                                            if (w == item_ptrs[k]) fprintf(stderr, " %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                        if (height >= 11) {
+                            FILE *pf = fopen(path, "r");
+                            unsigned char *pb = malloc(1 << 20);
+                            char pl[1024];
+                            int ph = 0;
+                            fprintf(stderr, "itemhold s%d", s);
+                            while (pf && pb && ph < 20 && fgets(pl, sizeof(pl), pf)) {
+                                if (strstr(pl, "/") || strstr(pl, "[")) continue;
+                                unsigned long a = 0, baddr = 0;
+                                char perms[8];
+                                if (sscanf(pl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                                if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                                unsigned long size = baddr - a;
+                                if (size < 0x10000 || size > 0x40000000UL) continue;
+                                for (unsigned long off = 0; off < size && ph < 20; off += (1 << 20) - 8) {
+                                    size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                    if (!read_mem(pid, a + off, pb, want)) continue;
+                                    for (size_t i = 0; i + 8 <= want && ph < 20; i += 8) {
+                                        unsigned long value = 0;
+                                        memcpy(&value, pb + i, 8);
+                                        if (value != item_ptrs[0]) continue;
+                                        unsigned long at = a + off + i;
+                                        if (at >= item_ptrs[0] && at < item_ptrs[0] + 0x40) continue;
+                                        ph++;
+                                        fprintf(stderr, " h%d", ph);
+                                        for (int d = -0x40; d <= 0x40; d += 8) {
+                                            unsigned long p = read_u64(pid, at + d);
+                                            if (p == container) fprintf(stderr, " box@%d", d);
+                                            if (p == seen_view_at[s]) fprintf(stderr, " view@%d", d);
+                                            for (int t = 0; t < index_count; t++) {
+                                                if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " rec %s@%d", tabs[t].name, d);
+                                                if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " inv %s@%d", tabs[t].name, d);
+                                            }
+                                        }
+                                        unsigned long obj = 0;
+                                        for (unsigned back = 0; back <= 0x80; back += 8) {
+                                            unsigned long vt = read_u64(pid, at - back);
+                                            if (vt >= image && vt < image + IMAGE_SIZE) {
+                                                fprintf(stderr, " vt-%x/%lx", back, vt - image);
+                                                obj = at - back;
+                                                break;
+                                            }
+                                        }
+                                        if (obj) {
+                                            for (int t = 0; t < index_count; t++) {
+                                                unsigned long roots[4] = {
+                                                    tabs[t].record,
+                                                    tabs[t].inv,
+                                                    tabs[t].record ? read_u64(pid, tabs[t].record + 0x20) : 0,
+                                                    tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0
+                                                };
+                                                for (int r = 0; r < 4; r++) {
+                                                    if (!heap_ptr(roots[r]) && r != 0) continue;
+                                                    if (r == 0 && !tabs[t].record) continue;
+                                                    unsigned span = r == 0 ? 0xB0 : 0x280;
+                                                    for (unsigned off = 0; off < span; off += 8) {
+                                                        unsigned long v = read_u64(pid, roots[r] + off);
+                                                        if (v == obj || v == at) fprintf(stderr, " owned %s r%d +%x", tabs[t].name, r, off);
+                                                        if (!heap_ptr(v) || in_image(image, v)) continue;
+                                                        for (unsigned o2 = 0; o2 < 0x100; o2 += 8) {
+                                                            unsigned long w = read_u64(pid, v + o2);
+                                                            if (w == obj || w == at) fprintf(stderr, " owned2 %s r%d +%x +%x", tabs[t].name, r, off, o2);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            for (unsigned off = 0; off <= 0x180; off += 8) {
+                                                unsigned long p = read_u64(pid, obj + off);
+                                                if (p == container) fprintf(stderr, " objbox +%x", off);
+                                                if (p == seen_view_at[s]) fprintf(stderr, " objview +%x", off);
+                                                for (int t = 0; t < index_count; t++) {
+                                                    if (tabs[t].record && p == tabs[t].record) fprintf(stderr, " objrec %s +%x", tabs[t].name, off);
+                                                    if (tabs[t].inv && p == tabs[t].inv) fprintf(stderr, " objinv %s +%x", tabs[t].name, off);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (pf) fclose(pf);
+                            free(pb);
+                            fprintf(stderr, " n %d\n", ph);
+                            {
+                                FILE *vf = fopen(path, "r");
+                                unsigned char *vb = malloc(1 << 20);
+                                char vl[1024];
+                                int vh = 0;
+                                while (vf && vb && vh < 8 && fgets(vl, sizeof(vl), vf)) {
+                                    if (strstr(vl, "/") || strstr(vl, "[")) continue;
+                                    unsigned long a = 0, baddr = 0;
+                                    char perms[8];
+                                    if (sscanf(vl, "%lx-%lx %7s", &a, &baddr, perms) != 3) continue;
+                                    if (strcmp(perms, "rw-p") || a < HEAP_LO || baddr > HEAP_HI || baddr <= a) continue;
+                                    unsigned long size = baddr - a;
+                                    if (size < 0x10000 || size > 0x40000000UL) continue;
+                                    for (unsigned long off = 0; off < size && vh < 8; off += (1 << 20) - 8) {
+                                        size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                                        if (!read_mem(pid, a + off, vb, want)) continue;
+                                        for (size_t i = 0; i + 8 <= want && vh < 8; i += 8) {
+                                            unsigned long value = 0;
+                                            memcpy(&value, vb + i, 8);
+                                            if (value != container) continue;
+                                            unsigned long at = a + off + i;
+                                            if (at >= container && at < container + 0x200) continue;
+                                            unsigned long start = at;
+                                            int back = 0;
+                                            for (; back < 32; back++) {
+                                                unsigned long prev = read_u64(pid, start - 8);
+                                                int pageish = prev == 0;
+                                                for (int p = 0; p < seen_count; p++) if (prev == seen_containers[p]) pageish = 1;
+                                                if (!pageish && heap_ptr(prev)) {
+                                                    uint32_t gw = read_u32(pid, prev + GRID_W_OFF);
+                                                    uint32_t gh = read_u32(pid, prev + GRID_H_OFF);
+                                                    if (gw == 12 && gh >= 5 && gh <= 16) pageish = 1;
+                                                }
+                                                if (!pageish) break;
+                                                start -= 8;
+                                            }
+                                            int slots = 0;
+                                            int pages_in = 0;
+                                            for (int d = 0; d < 40; d++) {
+                                                unsigned long p = read_u64(pid, start + (unsigned)d * 8);
+                                                int pageish = p == 0;
+                                                for (int q = 0; q < seen_count; q++) if (p == seen_containers[q]) { pageish = 1; pages_in++; }
+                                                if (!pageish && heap_ptr(p)) {
+                                                    uint32_t gw = read_u32(pid, p + GRID_W_OFF);
+                                                    uint32_t gh = read_u32(pid, p + GRID_H_OFF);
+                                                    if (gw == 12 && gh >= 5 && gh <= 16) pageish = 1;
+                                                }
+                                                if (!pageish) break;
+                                                slots++;
+                                            }
+                                            if (slots < 8 || pages_in < 1) continue;
+                                            fprintf(stderr, "vec s%d slots %d pages %d idx %d\n", s, slots, pages_in, (int)((at - start) / 8));
+                                            vh++;
+                                        }
+                                    }
+                                }
+                                if (vf) fclose(vf);
+                                free(vb);
+                                fprintf(stderr, "vecs s%d %d\n", s, vh);
+                            }
+                            fprintf(stderr, "itemfields s%d", s);
+                            for (unsigned off = 0; off <= 0x80; off += 4) {
+                                uint32_t first = read_u32(pid, item_ptrs[0] + off);
+                                int same = 1;
+                                for (int k = 1; k < nitems_here; k++) {
+                                    if (read_u32(pid, item_ptrs[k] + off) != first) same = 0;
+                                }
+                                if (same && first != 0 && first < 100000) fprintf(stderr, " %x:%u", off, first);
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                }
+            }
             int tab = tab_from_view(pid, seen_view_at[s], tabs, index_count);
+            for (int e = 0; tab < 0 && e < extra_view_n[s]; e++) tab = tab_from_view(pid, extra_view_at[s][e], tabs, index_count);
             if (tab < 0) continue;
             tab = page_for_container(pid, tabs, index_count, tab, seen_containers[s], seen_view_at[s]);
             if (strcmp(tabs[tab].kind, "folder") == 0) continue;
-            if (!tabs[tab].folder[0] && strcmp(tabs[tab].name, "Boss/Tablets") == 0) continue;
+            if (!tabs[tab].folder[0] && is_boss_folder(tabs[tab].name)) continue;
             if (seen_views[s] > chosen_views[tab]) {
+                chosen[tab] = s;
+                chosen_views[tab] = seen_views[s];
+            }
+        }
+        assign_by_inventory_key(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
+        assign_loaded_pages(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
+        assign_by_tab_panel(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
+        for (int s = 0; s < seen_count; s++) {
+            uint32_t gw = read_u32(pid, seen_containers[s] + GRID_W_OFF);
+            uint32_t gh = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+            if (gw <= 12 || gw > 512 || gh < 1 || gh > 16) continue;
+            int family = listed_page_family(pid, image, seen_containers[s]);
+            const char *want = family == 1 ? "Runes" : family == 2 ? "Currency" : NULL;
+            if (!want) continue;
+            int tab = tab_named(tabs, index_count, want);
+            if (tab < 0) continue;
+            for (int i = 0; i < index_count; i++) {
+                if (i != tab && chosen[i] == s) {
+                    chosen[i] = -1;
+                    chosen_views[i] = -1;
+                }
+            }
+            if (chosen[tab] >= 0 && chosen[tab] != s) {
+                uint32_t held_w = read_u32(pid, seen_containers[chosen[tab]] + GRID_W_OFF);
+                uint32_t held_n = read_u32(pid, seen_containers[chosen[tab]] + 0x190);
+                uint32_t new_n = read_u32(pid, seen_containers[s] + 0x190);
+                if (held_w > 12 && held_n >= new_n) continue;
+                chosen[tab] = -1;
+                chosen_views[tab] = -1;
+            }
+            if (chosen[tab] < 0) {
                 chosen[tab] = s;
                 chosen_views[tab] = seen_views[s];
             }
@@ -2442,7 +8050,9 @@ static int decode_stash(pid_t pid, unsigned long image) {
             int before = nitems;
             walk_inventory(pid, image, seen_containers[chosen[i]], i, items, &nitems, MAX_ITEMS);
             tabs[i].item_count = nitems - before;
-            if (tabs[i].item_count > 0) tabs[i].scanned = 1;
+            uint32_t stored = read_u32(pid, seen_containers[chosen[i]] + 0x190);
+            int empty_page = stored == 0 && ((width == 12 && height >= 11 && height <= 12) || (width > 12 && width <= 512 && height >= 1 && height <= 16));
+            if (tabs[i].item_count > 0 || empty_page) tabs[i].scanned = 1;
         }
         int tab_total = index_count;
         attach_boss_pages(pid, image, tabs, &tab_total, seen_containers, seen_view_at, seen_count, items, &nitems);
@@ -2451,67 +8061,9 @@ static int decode_stash(pid_t pid, unsigned long image) {
         free(tabs);
         return emitted;
     }
-    if (!stc_begin || visible < 0) {
-        if (!tablet_container) {
-            free(items);
-            free(tabs);
-            return 0;
-        }
-        snprintf(tabs[0].name, sizeof(tabs[0].name), "Tablets");
-        if (folder_named) snprintf(tabs[0].folder, sizeof(tabs[0].folder), "Boss/Tablets");
-        tabs[0].scanned = 1;
-        tabs[0].container = tablet_container;
-        int width = 0;
-        int height = 0;
-        if (!grid_of(pid, tablet_container, &width, &height)) {
-            width = 12;
-            height = 8;
-        }
-        tabs[0].cols = width;
-        tabs[0].rows = height;
-        int nitems = 0;
-        int real = walk_inventory(pid, image, tablet_container, 0, items, &nitems, MAX_ITEMS);
-        int emitted = real > 0 ? emit_snapshot(pid, tabs, 1, items, nitems) : 0;
-        free(items);
-        free(tabs);
-        return emitted;
-    }
-    int named = 0;
-    for (int i = 0; i < tab_count; i++) {
-        unsigned long entry = stc_begin + (unsigned long)i * STC_STRIDE;
-        char name[96];
-        if (!read_wstring(pid, entry, name, sizeof(name))) snprintf(name, sizeof(name), "Tab %d", i + 1);
-        else named++;
-        snprintf(tabs[i].name, sizeof(tabs[i].name), "%s", name);
-        tabs[i].cols = 12;
-        tabs[i].rows = 12;
-        unsigned long inv = (i == visible) ? open_container : read_u64(pid, entry + STC_INV_OFF);
-        int width = 0;
-        int height = 0;
-        if (!grid_of(pid, inv, &width, &height) || (width == 12 && height == 5)) continue;
-        tabs[i].cols = width;
-        tabs[i].rows = height;
-        tabs[i].container = inv;
-    }
-    if (!named) {
-        free(items);
-        free(tabs);
-        return 0;
-    }
-    int nitems = 0;
-    int real = 0;
-    for (int i = 0; i < tab_count; i++) {
-        if (!tabs[i].container) continue;
-        int before = nitems;
-        walk_inventory(pid, image, tabs[i].container, i, items, &nitems, MAX_ITEMS);
-        tabs[i].item_count = nitems - before;
-        real += tabs[i].item_count;
-    }
-    int emitted = 0;
-    if (real > 0) emitted = emit_snapshot(pid, tabs, tab_count, items, nitems);
     free(items);
     free(tabs);
-    return emitted;
+    return 0;
 }
 
 static int emit_inventory_meta(int stash_ui, int in_map_known, int in_map, LiveTab *tab, LiveItem *items, int nitems) {
@@ -2755,20 +8307,303 @@ static int decode_player_inventory(pid_t pid, unsigned long image) {
     snprintf(tab.kind, sizeof(tab.kind), "page");
     int nitems = 0;
     walk_inventory(pid, image, chosen, 0, items, &nitems, MAX_ITEMS);
-    int in_map_known = 0;
-    int in_map = 0;
-    detect_zone(pid, &in_map_known, &in_map);
-    int ok = emit_inventory_meta(0, in_map_known, in_map, &tab, items, nitems);
+    int ok = emit_inventory_meta(0, 0, 0, &tab, items, nitems);
     free(items);
     return ok;
+}
+
+static void json_hex(FILE *out, const unsigned char *buf, size_t n) {
+    fputc('"', out);
+    for (size_t i = 0; i < n; i++) fprintf(out, "%02x", buf[i]);
+    fputc('"', out);
+}
+
+static int tab_link_hit(pid_t pid, unsigned long node, LiveTab *tabs, int count, int *which, const char **field) {
+    for (int i = 0; i < count; i++) {
+        if (heap_ptr(tabs[i].inv) && node == tabs[i].inv) { *which = i; *field = "inv"; return 1; }
+        if (heap_ptr(tabs[i].record) && node == tabs[i].record) { *which = i; *field = "record"; return 1; }
+        if (!heap_ptr(tabs[i].record)) continue;
+        unsigned long a0 = read_u64(pid, tabs[i].record + 0xA0);
+        if (heap_ptr(a0) && node == a0) { *which = i; *field = "a0"; return 1; }
+        unsigned long widget = read_u64(pid, tabs[i].record + 0x20);
+        if (heap_ptr(widget) && node == widget) { *which = i; *field = "widget"; return 1; }
+    }
+    return 0;
+}
+
+static int dump_stash(pid_t pid, unsigned long image, const char *out_path) {
+    LiveTab *tabs = calloc(MAX_TABS, sizeof(LiveTab));
+    if (!tabs) return 0;
+    int ntabs = collect_stash_index(pid, image, tabs, MAX_TABS);
+    unsigned long containers[256];
+    unsigned long views[256];
+    int ncontainers = 0;
+    int view_hits = 0;
+    unsigned long *seen_hash = calloc(8192, sizeof(unsigned long));
+    if (!seen_hash) { free(tabs); return 0; }
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+    FILE *maps = fopen(path, "r");
+    if (!maps) { free(seen_hash); free(tabs); return 0; }
+    unsigned long vtable = image + ITEM_VIEW_RVA;
+    unsigned char needle[8];
+    memcpy(needle, &vtable, 8);
+    char line[1024];
+    while (fgets(line, sizeof(line), maps)) {
+        if (past_budget(&start, 20)) break;
+        if (strstr(line, "/") || strstr(line, "[")) continue;
+        unsigned long start_addr = 0, end_addr = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
+        if (strcmp(perms, "rw-p") != 0) continue;
+        if (start_addr < HEAP_LO || end_addr <= start_addr || end_addr > HEAP_HI) continue;
+        unsigned long size = end_addr - start_addr;
+        if (size < 0x10000 || size > 0x40000000UL) continue;
+        unsigned char *buf = malloc(1 << 20);
+        if (!buf) break;
+        for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+            if (past_budget(&start, 20)) break;
+            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+            if (!read_mem(pid, start_addr + off, buf, want)) continue;
+            for (size_t i = 0; i + 8 <= want; i += 8) {
+                if (i + 0x198 <= want && ncontainers < 256) {
+                    unsigned long maybe = 0;
+                    memcpy(&maybe, buf + i, 8);
+                    if (in_image(image, maybe)) {
+                        uint32_t gw = 0, gh = 0, gn = 0;
+                        unsigned long map = 0;
+                        memcpy(&gw, buf + i + GRID_W_OFF, 4);
+                        memcpy(&gh, buf + i + GRID_H_OFF, 4);
+                        memcpy(&gn, buf + i + 0x190, 4);
+                        memcpy(&map, buf + i + MAP_OFF, 8);
+                        int page = (gw == 12 && gh >= 5 && gh <= 16) || (gw > 12 && gw <= 512 && gh >= 1 && gh <= 16);
+                        if (page && gn >= 1 && gn <= 2000 && heap_ptr(map) && maybe == image + CONTAINER_VT_RVA) {
+                            unsigned long container = start_addr + off + i;
+                            unsigned hash = (unsigned)((container >> 4) & 8191);
+                            int probes = 0;
+                            while (seen_hash[hash] && seen_hash[hash] != container && probes < 8192) {
+                                hash = (hash + 1) & 8191;
+                                probes++;
+                            }
+                            if (probes < 8192 && seen_hash[hash] != container) {
+                                seen_hash[hash] = container;
+                                containers[ncontainers] = container;
+                                views[ncontainers] = 0;
+                                ncontainers++;
+                            }
+                        }
+                    }
+                }
+                if (memcmp(buf + i, needle, 8) != 0) continue;
+                unsigned long view = start_addr + off + i;
+                unsigned long container = read_u64(pid, view + VIEW_CONTAINER_OFF);
+                if (!heap_ptr(container)) continue;
+                view_hits++;
+                unsigned hash = (unsigned)((container >> 4) & 8191);
+                int probes = 0;
+                while (seen_hash[hash] && seen_hash[hash] != container && probes < 8192) {
+                    hash = (hash + 1) & 8191;
+                    probes++;
+                }
+                if (probes >= 8192 || seen_hash[hash] == container) continue;
+                seen_hash[hash] = container;
+                uint32_t gw = read_u32(pid, container + GRID_W_OFF);
+                uint32_t gh = read_u32(pid, container + GRID_H_OFF);
+                uint32_t gn = read_u32(pid, container + 0x190);
+                if (gw < 1 || gw > 512 || gh < 1 || gh > 64 || gn > 2000) continue;
+                if (!heap_ptr(read_u64(pid, container + MAP_OFF))) continue;
+                if (ncontainers >= 256) continue;
+                containers[ncontainers] = container;
+                views[ncontainers] = view;
+                ncontainers++;
+            }
+        }
+        free(buf);
+    }
+    fclose(maps);
+    unsigned long *reach_seen = calloc(16384, sizeof(unsigned long));
+    unsigned long reach_q[4096];
+    unsigned char reach_d[4096];
+    int rq = 0;
+    if (reach_seen) {
+        for (int i = 0; i < ntabs; i++) {
+            unsigned long seeds[3] = {tabs[i].inv, tabs[i].record ? read_u64(pid, tabs[i].record + 0x20) : 0, tabs[i].record ? read_u64(pid, tabs[i].record + 0xA0) : 0};
+            for (int s = 0; s < 3; s++) {
+                unsigned long p = seeds[s];
+                if (!heap_ptr(p) || in_image(image, p) || rq >= 4096) continue;
+                unsigned hash = (unsigned)((p >> 4) & 16383);
+                int probes = 0;
+                while (reach_seen[hash] && reach_seen[hash] != p && probes < 16384) { hash = (hash + 1) & 16383; probes++; }
+                if (probes >= 16384 || reach_seen[hash] == p) continue;
+                reach_seen[hash] = p;
+                reach_q[rq] = p;
+                reach_d[rq] = 0;
+                rq++;
+            }
+        }
+        for (int qi = 0; qi < rq && qi < 4096; qi++) {
+            if (reach_d[qi] >= 5) continue;
+            unsigned char body[0x1c0];
+            if (!read_mem(pid, reach_q[qi], body, sizeof(body))) continue;
+            uint32_t gw = 0, gh = 0, gn = 0;
+            memcpy(&gw, body + GRID_W_OFF, 4);
+            memcpy(&gh, body + GRID_H_OFF, 4);
+            memcpy(&gn, body + 0x190, 4);
+            unsigned long map = 0;
+            unsigned long bvt = 0;
+            memcpy(&map, body + MAP_OFF, 8);
+            memcpy(&bvt, body, 8);
+            if (gw >= 1 && gw <= 512 && gh >= 1 && gh <= 64 && gn <= 2000 && heap_ptr(map) && bvt == image + CONTAINER_VT_RVA && ncontainers < 256) {
+                int known = 0;
+                for (int c = 0; c < ncontainers; c++) if (containers[c] == reach_q[qi]) known = 1;
+                if (!known) {
+                    containers[ncontainers] = reach_q[qi];
+                    views[ncontainers] = 0;
+                    ncontainers++;
+                }
+            }
+            for (unsigned off = 0; off + 8 <= sizeof(body) && rq < 4096; off += 8) {
+                unsigned long child = 0;
+                memcpy(&child, body + off, 8);
+                if (!heap_ptr(child) || in_image(image, child)) continue;
+                unsigned hash = (unsigned)((child >> 4) & 16383);
+                int probes = 0;
+                while (reach_seen[hash] && reach_seen[hash] != child && probes < 16384) { hash = (hash + 1) & 16383; probes++; }
+                if (probes >= 16384 || reach_seen[hash] == child) continue;
+                reach_seen[hash] = child;
+                reach_q[rq] = child;
+                reach_d[rq] = (unsigned char)(reach_d[qi] + 1);
+                rq++;
+            }
+        }
+    }
+    free(reach_seen);
+    unsigned long ref_at[256][8];
+    int ref_n[256];
+    memset(ref_n, 0, sizeof(ref_n));
+    maps = fopen(path, "r");
+    if (maps && ncontainers > 0) {
+        while (fgets(line, sizeof(line), maps)) {
+            if (strstr(line, "/") || strstr(line, "[")) continue;
+            unsigned long start_addr = 0, end_addr = 0;
+            char perms[8];
+            if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
+            if (strcmp(perms, "rw-p") != 0) continue;
+            if (start_addr < HEAP_LO || end_addr <= start_addr || end_addr > HEAP_HI) continue;
+            unsigned long size = end_addr - start_addr;
+            if (size < 0x10000 || size > 0x40000000UL) continue;
+            unsigned char *buf = malloc(1 << 20);
+            if (!buf) break;
+            for (unsigned long off = 0; off < size; off += (1 << 20) - 8) {
+                size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
+                if (!read_mem(pid, start_addr + off, buf, want)) continue;
+                for (size_t i = 0; i + 8 <= want; i += 8) {
+                    unsigned long value = 0;
+                    memcpy(&value, buf + i, 8);
+                    for (int c = 0; c < ncontainers; c++) {
+                        if (value != containers[c] || ref_n[c] >= 8) continue;
+                        ref_at[c][ref_n[c]++] = start_addr + off + i;
+                    }
+                }
+            }
+            free(buf);
+        }
+        fclose(maps);
+    }
+    FILE *out = fopen(out_path, "w");
+    if (!out) { free(seen_hash); free(tabs); return 0; }
+    fprintf(out, "{\"pid\":%d,\"image\":\"%lx\",\"viewHits\":%d,\"pages\":%d,\"tabs\":[", (int)pid, image, view_hits, ncontainers);
+    for (int i = 0; i < ntabs; i++) {
+        if (i) fputc(',', out);
+        fputs("{\"name\":", out);
+        json_string(out, tabs[i].name);
+        fprintf(out, ",\"kind\":");
+        json_string(out, tabs[i].kind);
+        fprintf(out, ",\"inv\":\"%lx\",\"record\":\"%lx\",\"a0\":\"%lx\",\"widget\":\"%lx\",\"raw\":",
+                tabs[i].inv, tabs[i].record,
+                heap_ptr(tabs[i].record) ? read_u64(pid, tabs[i].record + 0xA0) : 0,
+                heap_ptr(tabs[i].record) ? read_u64(pid, tabs[i].record + 0x20) : 0);
+        unsigned char raw[0xE0];
+        memset(raw, 0, sizeof(raw));
+        if (heap_ptr(tabs[i].record) && tabs[i].record >= 0x20) read_mem(pid, tabs[i].record - 0x20, raw, sizeof(raw));
+        json_hex(out, raw, sizeof(raw));
+        fputc('}', out);
+    }
+    fputs("],\"containers\":[", out);
+    LiveItem *items = calloc(800, sizeof(LiveItem));
+    for (int c = 0; c < ncontainers; c++) {
+        if (c) fputc(',', out);
+        unsigned long container = containers[c];
+        unsigned long view = views[c];
+        uint32_t gw = read_u32(pid, container + GRID_W_OFF);
+        uint32_t gh = read_u32(pid, container + GRID_H_OFF);
+        uint32_t gn = read_u32(pid, container + 0x190);
+        unsigned long vt = read_u64(pid, container);
+        int linked = tab_from_view(pid, view, tabs, ntabs);
+        fprintf(out, "{\"at\":\"%lx\",\"w\":%u,\"h\":%u,\"n\":%u,\"vt\":\"%lx\",\"linked\":%d,\"refs\":[", container, gw, gh, gn, in_image(image, vt) ? vt - image : 0, linked);
+        for (int r = 0; r < ref_n[c]; r++) fprintf(out, "%s\"%lx\"", r ? "," : "", ref_at[c][r]);
+        fputs("],\"owners\":[", out);
+        for (int r = 0; r < ref_n[c]; r++) {
+            unsigned char win[0xC0];
+            memset(win, 0, sizeof(win));
+            if (ref_at[c][r] >= 0x40) read_mem(pid, ref_at[c][r] - 0x40, win, sizeof(win));
+            if (r) fputc(',', out);
+            json_hex(out, win, sizeof(win));
+        }
+        fputs("],\"chain\":[", out);
+        unsigned long node = view ? view_object(pid, view) : container;
+        for (int depth = 0; depth < 16 && heap_ptr(node); depth++) {
+            int which = -1;
+            const char *field = "";
+            tab_link_hit(pid, node, tabs, ntabs, &which, &field);
+            unsigned long next = read_u64(pid, node + 0xB8);
+            unsigned long nvt = read_u64(pid, node);
+            if (depth) fputc(',', out);
+            fprintf(out, "{\"d\":%d,\"vt\":\"%lx\",\"tab\":%d,\"field\":", depth, in_image(image, nvt) ? nvt - image : 0, which);
+            json_string(out, field);
+            unsigned char head[0x40];
+            memset(head, 0, sizeof(head));
+            read_mem(pid, node, head, sizeof(head));
+            fputs(",\"head\":", out);
+            json_hex(out, head, sizeof(head));
+            fputc('}', out);
+            if (!heap_ptr(next) || next == node) break;
+            node = next;
+        }
+        fputs("],\"items\":[", out);
+        int nitems = 0;
+        if (items) walk_inventory(pid, image, container, 0, items, &nitems, 800);
+        for (int i = 0; i < nitems; i++) {
+            if (i) fputc(',', out);
+            fputs("{\"base\":", out);
+            json_string(out, items[i].base);
+            fputs(",\"name\":", out);
+            json_string(out, items[i].name);
+            fputs(",\"class\":", out);
+            json_string(out, items[i].item_class);
+            fprintf(out, ",\"stack\":%d,\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", items[i].stack, items[i].x, items[i].y, items[i].w, items[i].h);
+        }
+        fputs("]}", out);
+    }
+    fputs("]}\n", out);
+    fclose(out);
+    free(items);
+    free(seen_hash);
+    free(tabs);
+    fprintf(stderr, "dump tabs %d views %d pages %d reach %d -> %s\n", ntabs, view_hits, ncontainers, rq, out_path);
+    return 1;
 }
 
 int main(int argc, char **argv) {
     int inventory_mode = 0;
     int area_mode = 0;
+    const char *dump_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--inventory") == 0) inventory_mode = 1;
         if (strcmp(argv[i], "--area") == 0) area_mode = 1;
+        if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) dump_path = argv[++i];
     }
     int pid = find_game_pid();
     if (!pid) {
@@ -2798,16 +8633,17 @@ int main(int argc, char **argv) {
         else printf("{\"state\":\"area\",\"inMap\":%s}\n", in_map ? "true" : "false");
         return 0;
     }
+    if (dump_path) {
+        if (!dump_stash((pid_t)pid, base, dump_path)) {
+            printf("{\"state\":\"error\",\"message\":\"Could not write the stash snapshot.\"}\n");
+            return 1;
+        }
+        printf("{\"state\":\"dumped\"}\n");
+        return 0;
+    }
     if (inventory_mode) {
         if (decode_player_inventory((pid_t)pid, base)) return 0;
         printf("{\"state\":\"probe\",\"message\":\"Could not read the main inventory grid. Stand in-game with your bags visible, then try Force check.\"}\n");
-        return 0;
-    }
-    unsigned long vtable = base + ITEM_VIEW_RVA;
-    unsigned long slot = read_u64((pid_t)pid, vtable);
-    if (slot < base || slot >= base + IMAGE_SIZE) {
-        printf("{\"state\":\"probe\",\"message\":\"Read-only attach succeeded for pid %d (%s) at 0x%lx. This client build does not match the stash layout reference, so tabs were not decoded and nothing in game was changed.\"}\n",
-               pid, comm, base);
         return 0;
     }
     if (decode_stash((pid_t)pid, base)) return 0;

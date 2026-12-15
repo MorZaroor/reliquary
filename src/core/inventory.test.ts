@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { quoteForItem } from "./inventory.js";
+import { isInventoryCurrency, quoteForItem, shouldAutoPriceInventoryItem } from "./inventory.js";
 import type { ItemSnapshot, PriceQuote } from "./types.js";
 
 function item(mods: { implicit?: string[]; lines?: string[] }, priceKey = "current"): ItemSnapshot {
@@ -45,6 +45,27 @@ function quote(partial: Partial<PriceQuote> & Pick<PriceQuote, "priceKey" | "lin
     ...partial,
   };
 }
+
+test("tablets are priced instead of being treated as currency", () => {
+  const tablet = item({ lines: ["Map has 20% increased Pack Size"] });
+  tablet.name = "Breach Tablet";
+  tablet.baseType = "Breach Tablet";
+  tablet.itemClass = "Tablet";
+  tablet.icon = "tablet";
+  assert.equal(isInventoryCurrency(tablet), false);
+  assert.equal(shouldAutoPriceInventoryItem(tablet), true);
+
+  const misread = { ...tablet, itemClass: "Currency", rarity: "Currency", icon: "currency" as const };
+  assert.equal(isInventoryCurrency(misread), false);
+  assert.equal(shouldAutoPriceInventoryItem(misread), true);
+
+  const generic = { ...tablet, name: "Generic Augment", baseType: "Generic Augment", itemClass: "Currency", rarity: "Currency", icon: "currency" as const };
+  assert.equal(isInventoryCurrency(generic), false);
+
+  const orb = { ...tablet, name: "Exalted Orb", baseType: "Exalted Orb", itemClass: "StackableCurrency", rarity: "Currency", icon: "currency" as const, lines: [] };
+  assert.equal(isInventoryCurrency(orb), true);
+  assert.equal(shouldAutoPriceInventoryItem(orb), false);
+});
 
 test("an exact price still applies when only the line wording changed", () => {
   const gloves = item({ lines: ["Gain 59 Life per enemy killed"] });

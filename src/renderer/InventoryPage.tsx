@@ -69,7 +69,7 @@ export function InventoryPage({ state }: { state: AppState }) {
           <header>
             <h2>Inventory</h2>
             <p className="muted">
-              Auto watch while mapping (when detected). Only identified items are auto-priced. Currency stacks are shown only.
+              Auto watch reloads the bag when it changes. Only identified items are auto-priced. Currency stacks are shown only.
             </p>
           </header>
           <div className="inventory-bar">
@@ -367,12 +367,6 @@ function inventoryStatus(state: AppState, scanning: boolean): { kind: "ok" | "er
   if (state.mode === "fixture" || state.sample) return { kind: "ok", text: "Use the live scanner for inventory reads." };
   if (state.settings.inventoryWatch === "off" && !state.inventory.forcePending) {
     return { kind: "ok", text: "Watch off" };
-  }
-  if (state.inventory.stashUiOpen && !state.inventory.forcePending) {
-    return { kind: "ok", text: "Paused — stash or vendor open" };
-  }
-  if (state.settings.inventoryWatch === "auto_map" && state.inventory.inMap === false && !state.inventory.forcePending) {
-    return { kind: "ok", text: "Paused — not in a map" };
   }
   if (state.inventory.watching) return { kind: "ok", text: "Watching" };
   return { kind: "ok", text: "Idle" };

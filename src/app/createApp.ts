@@ -75,7 +75,10 @@ function isLiveIndex(snapshot: StashSnapshot | null): boolean {
 }
 
 function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSnapshot): StashSnapshot {
-  if (!previous || !isLiveIndex(previous) || !isLiveIndex(incoming)) return incoming;
+  if (!previous || !isLiveIndex(previous) || !isLiveIndex(incoming)) {
+    if (previous && isLiveIndex(previous) && !isLiveIndex(incoming)) return previous;
+    return incoming;
+  }
   const prevByKey = new Map(previous.tabs.map((tab) => [tabKey(tab.path, tab.name), tab]));
   const tabs = incoming.tabs.map((tab) => {
     const old = prevByKey.get(tabKey(tab.path, tab.name));
@@ -93,7 +96,16 @@ function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSnapshot)
     if (!tabId) return [];
     return tabId === item.tabId ? [item] : [{ ...item, tabId }];
   });
-  return { ...incoming, tabs, items: [...kept, ...incoming.items] };
+  const freshCells = new Set(
+    incoming.items.filter((item) => scannedNow.has(tabKey(item.tabPath, item.tabName))).map(itemCellKey),
+  );
+  const keptUnique = kept.filter((item) => !freshCells.has(itemCellKey(item)));
+  return { ...incoming, tabs, items: [...keptUnique, ...incoming.items] };
+}
+
+function itemCellKey(item: ItemSnapshot): string {
+  const mods = [...item.implicits, ...item.lines].map((line) => `${line.text}:${line.values.join(",")}`).join("\n");
+  return [item.baseType, item.name, item.rarity, item.ilvl, item.x, item.y, mods].join("\0");
 }
 
 function cloneState(state: AppState): AppState {
@@ -220,15 +232,23 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
   }
 
   async function scanNow(): Promise<void> {
-    if (!seen) {
-      notify(state.readerMessage ?? "Open your stash in game, then scan.");
-      emit();
-      return;
-    }
     state.scanning = true;
     emit();
     try {
+      const poll = await activeReader().poll();
+      if (poll.state !== "open") {
+        seen = null;
+        state.stashOpen = false;
+        state.readerMessage = poll.state === "closed" ? null : poll.message;
+        notify(poll.state === "closed" ? "Open your stash in game, then scan." : (poll.message ?? "Open your stash in game, then scan."));
+        return;
+      }
+      state.stashOpen = true;
+      state.readerMessage = null;
+      seen = { ...poll.snapshot, league: state.settings.league };
       await apply(seen, "Scan finished");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Scan failed.");
     } finally {
       state.scanning = false;
       emit();
@@ -351,8 +371,6 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     await pump();
   }
 
-  let lastZoneCheck = 0;
-
   async function inventoryTick(force: boolean) {
     const reader = activeReader();
     if (!reader.pollInventory || state.sample) return;
@@ -360,34 +378,6 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     if (!forceRun && state.settings.inventoryWatch === "off") {
       state.inventory.watching = false;
       return;
-    }
-    if (!forceRun && state.settings.inventoryWatch === "auto_map" && state.inventory.inMap !== true) {
-      const nowMs = Date.now();
-      if (nowMs - lastZoneCheck < 15000) {
-        state.inventory.watching = false;
-        state.inventory.message = "Auto watch is idle in the hideout. It turns on inside a map.";
-        return;
-      }
-      lastZoneCheck = nowMs;
-      try {
-        const zone = await reader.pollInventory(true);
-        if (zone.state === "inventory") state.inventory.inMap = zone.inMap;
-        if (state.inventory.inMap !== true) {
-          state.inventory.watching = false;
-          state.inventory.message = zone.state === "inventory"
-            ? "Auto watch is idle in the hideout. It turns on inside a map."
-            : zone.state === "closed"
-              ? zone.reason ?? null
-              : zone.message;
-          emit();
-          return;
-        }
-      } catch (error) {
-        state.inventory.watching = false;
-        state.inventory.message = error instanceof Error ? error.message : "Could not tell whether you are in a map.";
-        emit();
-        return;
-      }
     }
     let poll;
     try {
@@ -413,12 +403,6 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     state.inventory.message = null;
     state.inventory.stashUiOpen = poll.stashUiOpen;
     state.inventory.inMap = poll.inMap;
-    lastZoneCheck = Date.now();
-    const paused = !forceRun && (poll.stashUiOpen || state.settings.inventoryWatch === "auto_map" && poll.inMap !== true);
-    if (paused) {
-      state.inventory.watching = false;
-      return;
-    }
     state.inventory.watching = true;
     if (!poll.snapshot) return;
     const stamped: StashSnapshot = {
