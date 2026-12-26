@@ -9,6 +9,8 @@ import { EconomyPage } from "./EconomyPage";
 import { GuidePage } from "./GuidePage";
 import { InventoryPage } from "./InventoryPage";
 import { LivePage } from "./LivePage";
+import { itemOnCurrencyTab } from "../core/market";
+import { FragmentBoard } from "./fragmentBoard";
 import { SpecialBoard, specialLayoutFor } from "./specialBoard";
 import { fitCell, useStageBox } from "./stageBox";
 
@@ -91,15 +93,17 @@ export function App() {
   const tabs = state.snapshot?.tabs ?? [];
   const navTabs = tabs.filter((tab) => tab.kind !== "page");
   const activeTab = navTabs.find((tab) => tab.id === tabId) ?? navTabs[0] ?? null;
-  const bossPages = activeTab?.name === "Boss/Tablets" ? tabs.filter((tab) => tab.kind === "page" && tab.path[0] === "Boss/Tablets") : [];
+  const fragmentFolder = activeTab?.name === "Boss/Tablets" || activeTab?.name === "Frags/Tablets";
+  const bossPages = fragmentFolder ? tabs.filter((tab) => tab.kind === "page" && (tab.path[0] === "Boss/Tablets" || tab.path[0] === "Frags/Tablets")) : [];
   const shownItems = presentItems(state.snapshot?.items ?? [], tabs);
   const items = filteredItems(shownItems, state, activeTab?.id ?? null, query, rarity, priced, minPrice, bossPages.map((tab) => tab.id));
-  const whole = snapshotWorth(state.snapshot ? { ...state.snapshot, items: shownItems } : null, state.prices, Date.now(), state.settings.staleAfterHours);
+  const worthItems = (items: ItemSnapshot[]) => items.filter((item) => state.prices[item.priceKey] || !itemOnCurrencyTab(item, tabs));
+  const whole = snapshotWorth(state.snapshot ? { ...state.snapshot, items: worthItems(shownItems) } : null, state.prices, Date.now(), state.settings.staleAfterHours);
   const tabItems = shownItems.filter((item) => bossPages.length ? bossPages.some((tab) => tab.id === item.tabId) : !activeTab || item.tabId === activeTab.id);
-  const tabWorth = summarizeWorth(tabItems, state.prices, Date.now(), state.settings.staleAfterHours);
+  const tabWorth = summarizeWorth(worthItems(tabItems), state.prices, Date.now(), state.settings.staleAfterHours);
   const selected = shownItems.find((item) => item.instanceId === state.selectedIds.at(-1)) ?? null;
-  const unpricedHere = tabItems.filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
-  const unpricedAll = shownItems.filter((item) => !state.prices[item.priceKey]).map((item) => item.instanceId);
+  const unpricedHere = tabItems.filter((item) => !itemOnCurrencyTab(item, tabs) && !state.prices[item.priceKey]).map((item) => item.instanceId);
+  const unpricedAll = shownItems.filter((item) => !itemOnCurrencyTab(item, tabs) && !state.prices[item.priceKey]).map((item) => item.instanceId);
   const hoverQuote = hover ? state.prices[hover.item.priceKey] : undefined;
   const guides = state.settings.guides ?? [];
   const activeGuide = guideById(guides, state.settings.activeGuideId);
@@ -318,15 +322,20 @@ export function App() {
               <button disabled={!unpricedAll.length} onClick={() => void api.enqueueItems(unpricedAll, strategy)}>
                 Price every unpriced ({unpricedAll.length})
               </button>
+              <button type="button" onClick={() => void api.refreshKnownUniques()}>
+                Refresh unique prices
+              </button>
               <p className="muted hint">Ctrl-click adds items. Shift-click selects the range. A red frame is an item with no price yet.</p>
             </div>
             <div className="board-stage">
               {state.settings.view === "grid" && activeTab && specialLayoutFor(activeTab) ? (
                 <SpecialBoard tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+              ) : fragmentFolder && state.settings.view === "grid" ? (
+                <FragmentBoard pages={bossPages} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+              ) : fragmentFolder && items.length === 0 ? (
+                <Unscanned tab={activeTab} scanning={state.scanning} />
               ) : activeTab && (activeTab.kind === "folder" || activeTab.scanned === false) ? (
                 <Unscanned tab={activeTab} scanning={state.scanning} />
-              ) : bossPages.length && state.settings.view === "grid" ? (
-                <BossBoard pages={bossPages} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
               ) : state.settings.view === "grid" && activeTab ? (
                 <Grid tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
               ) : (
@@ -380,7 +389,7 @@ function Unscanned({ tab, scanning }: { tab: StashTab; scanning: boolean }) {
       <button className="primary" onClick={() => void api.scanNow()} disabled={scanning}>
         {scanning ? "Scanning" : "Scan now"}
       </button>
-      <p className="muted">Reads every stash page already opened in this session. It does not switch tabs.</p>
+      <p className="muted">{tab.name === "Frags/Tablets" || tab.name === "Boss/Tablets" ? "Open Fragments, Tablets, or Trials in that stash, then scan. Each page you have opened this session is read. Tabs are not switched." : "Reads every stash page already opened in this session. It does not switch tabs."}</p>
     </div>
   );
 }
@@ -391,50 +400,6 @@ function Worth({ title, summary }: { title: string; summary: ReturnType<typeof s
       <h2>{title}</h2>
       <strong>{summary.priced ? `≈ ${summary.divine.toFixed(2)} divine` : "No prices yet"}</strong>
       <span>{summary.priced} priced · {summary.unpriced} unpriced · {summary.stale} stale{summary.complete ? "" : " · partial"}</span>
-    </div>
-  );
-}
-
-function BossBoard({
-  pages,
-  items,
-  prices,
-  selected,
-  onSelect,
-  onHover,
-}: {
-  pages: StashTab[];
-  items: ItemSnapshot[];
-  prices: Record<string, PriceQuote>;
-  selected: string[];
-  onSelect: ItemSelect;
-  onHover: (item: ItemSnapshot | null, x?: number, y?: number) => void;
-}) {
-  const sections = ["Fragments", "Tablets", "Trials"].filter((section) => pages.some((tab) => tab.path[1] === section));
-  const [section, setSection] = useState(sections.includes("Tablets") ? "Tablets" : sections[0] ?? "Tablets");
-  const inSection = pages.filter((tab) => tab.path[1] === section);
-  const [pageId, setPageId] = useState(inSection[0]?.id ?? "");
-  const page = inSection.find((tab) => tab.id === pageId) ?? inSection[0] ?? null;
-  return (
-    <div className="special board-fill">
-      <div className="sections">
-        {sections.map((entry) => (
-          <button key={entry} className={entry === section ? "on" : ""} onClick={() => setSection(entry)}>
-            {entry}
-          </button>
-        ))}
-      </div>
-      {inSection.length > 1 && (
-        <div className="pages">
-          {inSection.map((tab) => (
-            <button key={tab.id} className={tab.id === page?.id ? "on" : ""} onClick={() => setPageId(tab.id)}>
-              {tab.name}
-              <span>{items.filter((item) => item.tabId === tab.id).length}</span>
-            </button>
-          ))}
-        </div>
-      )}
-      {page && <Grid tab={page} items={items} prices={prices} selected={selected} onSelect={onSelect} onHover={onHover} />}
     </div>
   );
 }
@@ -499,7 +464,7 @@ function Table({ items, state, onSelect, onHover }: { items: ItemSnapshot[]; sta
           return (
             <tr
               key={item.instanceId}
-              className={`${quote ? "" : "unpriced"} ${state.selectedIds.includes(item.instanceId) ? "selected" : ""} ${stale ? "stale" : ""}`}
+              className={`${quote || itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "" : "unpriced"} ${state.selectedIds.includes(item.instanceId) ? "selected" : ""} ${stale ? "stale" : ""}`}
               onClick={(event) => onSelect(item.instanceId, event, order)}
               onMouseEnter={(event) => onHover(item, event.clientX, event.clientY)}
               onMouseMove={(event) => onHover(item, event.clientX, event.clientY)}
@@ -510,7 +475,7 @@ function Table({ items, state, onSelect, onHover }: { items: ItemSnapshot[]; sta
               <td className={`rarity-${item.rarity.toLowerCase()}`}>{item.rarity}</td>
               <td>{item.ilvl || "—"}</td>
               <td>{item.lines.length}</td>
-              <td>{quote ? formatQuote(quote) : "Unpriced"}</td>
+              <td>{quote ? formatQuote(quote) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "—" : "Unpriced"}</td>
               <td>
                 {item.tradeUrl && (
                   <button
@@ -539,7 +504,7 @@ function Detail({ item, state, strategy, setStrategy }: { item: ItemSnapshot; st
       <h2><ItemThumb item={item} />{displayName(item)}</h2>
       <p className="muted">{displayName(item) === item.baseType || item.baseType === "Generic Augment" ? displayName(item) : item.baseType} · {tabLabel(item.tabPath, item.tabName)} · ilvl {item.ilvl || "—"}{item.corrupted ? " · corrupted" : ""}</p>
       <LineGroups item={item} />
-      <p className="price">{quote ? formatQuote(quote) : "Not priced"}</p>
+      <p className="price">{quote ? formatQuote(quote) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "Currency tab" : "Not priced"}</p>
       {(item.tradeUrl ?? quote?.tradeUrl) && (
         <button onClick={() => void api.openExternal((item.tradeUrl ?? quote?.tradeUrl)!)}>Open trade search</button>
       )}
@@ -715,7 +680,7 @@ function filteredItems(items: ItemSnapshot[], state: AppState, tabId: string | n
     const quote = state.prices[item.priceKey];
     const stale = quote ? Date.now() - Date.parse(quote.pricedAt) > state.settings.staleAfterHours * 3600_000 : false;
     if (priced === "priced" && !quote) return false;
-    if (priced === "unpriced" && quote) return false;
+    if (priced === "unpriced" && (quote || itemOnCurrencyTab(item, state.snapshot?.tabs ?? []))) return false;
     if (priced === "stale" && !stale) return false;
     if (minPrice && (!quote || (quote.chaos ?? 0) < minimum)) return false;
     if (!needle) return true;

@@ -1,13 +1,26 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { ECONOMY_CATEGORIES, economyCategory, parseEconomy, type EconomyRefreshStep, type EconomySnapshot } from "../core/economy.js";
+import {
+  ECONOMY_CATEGORIES,
+  ECONOMY_PROBE_IDS,
+  economyKind,
+  economyLabel,
+  parseEconomy,
+  type EconomyCategory,
+  type EconomyRefreshStep,
+  type EconomySnapshot,
+} from "../core/economy.js";
 
 /** Quiet gap between category requests so a full refresh stays one request at a time. */
 export const ECONOMY_REFRESH_GAP_MS = 1500;
 /** Extra wait after poe.ninja asks us to slow down, then that category is tried once more. */
 export const ECONOMY_REFRESH_BACKOFF_MS = 8000;
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const HEADERS = {
+  Accept: "application/json",
+  "User-Agent": "Reliquary/1.2 (personal stash ledger)",
+};
 
 function leagueSlug(league: string): string {
   const slug = league.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -15,10 +28,109 @@ function leagueSlug(league: string): string {
   return slug;
 }
 
+function categoryId(category: string): string {
+  const id = category.trim();
+  if (!/^[A-Za-z][A-Za-z0-9]+$/.test(id)) throw new Error("That economy category is not on poe.ninja.");
+  return id;
+}
+
+function leagueDir(root: string, league: string): string {
+  return path.join(root, "economy", leagueSlug(league));
+}
+
 function snapshotFile(root: string, league: string, category: string): string {
-  const known = economyCategory(category);
-  if (!known) throw new Error("That economy category is not on poe.ninja.");
-  return path.join(root, "economy", leagueSlug(league), `${known.id}.json`);
+  return path.join(leagueDir(root, league), `${categoryId(category)}.json`);
+}
+
+function categoriesFile(root: string, league: string): string {
+  return path.join(leagueDir(root, league), "categories.json");
+}
+
+function overviewUrl(league: string, category: string, kind: "exchange" | "stash"): string {
+  const type = encodeURIComponent(category);
+  const leagueName = encodeURIComponent(league);
+  return kind === "stash"
+    ? `https://poe.ninja/poe2/api/economy/stash/current/item/overview?league=${leagueName}&type=${type}`
+    : `https://poe.ninja/poe2/api/economy/exchange/current/overview?league=${leagueName}&type=${type}`;
+}
+
+async function fetchOverview(league: string, category: string, kind: "exchange" | "stash", fetchImpl: typeof fetch): Promise<unknown> {
+  const response = await fetchImpl(overviewUrl(league, category, kind), { headers: HEADERS });
+  if (!response.ok) throw new Error(`poe.ninja did not return ${economyLabel(category)} prices (${response.status}).`);
+  return response.json();
+}
+
+function categoryFromId(id: string, kind?: "exchange" | "stash"): EconomyCategory {
+  const known = ECONOMY_CATEGORIES.find((entry) => entry.id === id);
+  return known ?? { id, label: economyLabel(id), kind: kind ?? economyKind(id) };
+}
+
+/** Categories saved for this league, or the seed list if Refresh all has not discovered them yet. */
+export async function readEconomyCategories(root: string, league: string): Promise<EconomyCategory[]> {
+  try {
+    const raw = JSON.parse(await readFile(categoriesFile(root, league), "utf8")) as EconomyCategory[];
+    if (Array.isArray(raw) && raw.every((entry) => entry && typeof entry.id === "string" && typeof entry.label === "string")) {
+      return raw.map((entry) => ({ id: entry.id, label: entry.label, kind: entry.kind === "stash" ? "stash" : "exchange" }));
+    }
+  } catch {
+    /* use seed or files below */
+  }
+  try {
+    const files = await readdir(leagueDir(root, league));
+    const ids = files.filter((file) => file.endsWith(".json") && file !== "categories.json").map((file) => file.replace(/\.json$/, ""));
+    if (ids.length) return ids.map((id) => categoryFromId(id));
+  } catch {
+    /* seed */
+  }
+  return ECONOMY_CATEGORIES;
+}
+
+async function saveCategories(root: string, league: string, categories: EconomyCategory[]): Promise<void> {
+  await mkdir(leagueDir(root, league), { recursive: true });
+  await writeFile(categoriesFile(root, league), JSON.stringify(categories));
+}
+
+/** Asks poe.ninja which categories currently have prices. */
+export async function discoverEconomyCategories(
+  root: string,
+  league: string,
+  fetchImpl: typeof fetch = fetch,
+  pause: (ms: number) => Promise<void> = wait,
+): Promise<EconomyCategory[]> {
+  const name = league.trim();
+  if (!name) throw new Error("Choose a league before loading economy prices.");
+  const found: EconomyCategory[] = [];
+  const probed = [...new Set(ECONOMY_PROBE_IDS)];
+  for (let index = 0; index < probed.length; index += 1) {
+    const id = probed[index]!;
+    if (index > 0) await pause(400);
+    const preferred = economyKind(id);
+    const order: Array<"exchange" | "stash"> = preferred === "stash" ? ["stash", "exchange"] : ["exchange", "stash"];
+    for (const kind of order) {
+      try {
+        const payload = await fetchOverview(name, id, kind, fetchImpl);
+        const snapshot = parseEconomy(name, id, payload, new Date().toISOString(), kind);
+        if (!snapshot.items.length) continue;
+        found.push(categoryFromId(id, snapshot.kind));
+        break;
+      } catch (error) {
+        if (!refusedStatus(error)) continue;
+        await pause(ECONOMY_REFRESH_BACKOFF_MS);
+        try {
+          const payload = await fetchOverview(name, id, kind, fetchImpl);
+          const snapshot = parseEconomy(name, id, payload, new Date().toISOString(), kind);
+          if (!snapshot.items.length) continue;
+          found.push(categoryFromId(id, snapshot.kind));
+          break;
+        } catch {
+          /* try the other overview */
+        }
+      }
+    }
+  }
+  const categories = found.length ? found : ECONOMY_CATEGORIES;
+  await saveCategories(root, name, categories);
+  return categories;
 }
 
 /** The last prices saved for this league and category, or nothing if Refresh has not been used. */
@@ -26,12 +138,21 @@ export async function readSavedEconomy(root: string, league: string, category: s
   try {
     const raw = await readFile(snapshotFile(root, league, category), "utf8");
     const snapshot = JSON.parse(raw) as EconomySnapshot;
-    const known = economyCategory(category);
-    if (!snapshot || !Array.isArray(snapshot.items) || snapshot.league !== league.trim() || snapshot.category !== known?.id) return null;
+    if (!snapshot || !Array.isArray(snapshot.items) || snapshot.league !== league.trim() || snapshot.category !== categoryId(category)) return null;
     return snapshot;
   } catch {
     return null;
   }
+}
+
+export async function readAllSavedEconomy(root: string, league: string): Promise<EconomySnapshot[]> {
+  const categories = await readEconomyCategories(root, league);
+  const snapshots: EconomySnapshot[] = [];
+  for (const category of categories) {
+    const saved = await readSavedEconomy(root, league, category.id);
+    if (saved) snapshots.push(saved);
+  }
+  return snapshots;
 }
 
 /** Downloads every price in one poe.ninja category and replaces the saved copy. */
@@ -41,20 +162,18 @@ export async function refreshSavedEconomy(
   category: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<EconomySnapshot> {
-  const known = economyCategory(category);
+  const id = categoryId(category);
   const name = league.trim();
-  if (!known) throw new Error("That economy category is not on poe.ninja.");
   if (!name) throw new Error("Choose a league before loading economy prices.");
-  const url = `https://poe.ninja/poe2/api/economy/exchange/current/overview?league=${encodeURIComponent(name)}&type=${encodeURIComponent(known.id)}`;
-  const response = await fetchImpl(url, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "Reliquary/1.2 (personal stash ledger)",
-    },
-  });
-  if (!response.ok) throw new Error(`poe.ninja did not return ${known.label} prices (${response.status}).`);
-  const snapshot = parseEconomy(name, known.id, await response.json(), new Date().toISOString());
-  const file = snapshotFile(root, name, known.id);
+  const categories = await readEconomyCategories(root, name);
+  const known = categoryFromId(id, categories.find((entry) => entry.id === id)?.kind);
+  const payload = await fetchOverview(name, id, known.kind, fetchImpl);
+  let snapshot = parseEconomy(name, id, payload, new Date().toISOString(), known.kind);
+  if (!snapshot.items.length && known.kind === "exchange") {
+    const stashPayload = await fetchOverview(name, id, "stash", fetchImpl);
+    snapshot = parseEconomy(name, id, stashPayload, new Date().toISOString(), "stash");
+  }
+  const file = snapshotFile(root, name, id);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, JSON.stringify(snapshot));
   return snapshot;
@@ -85,9 +204,10 @@ export async function refreshAllSavedEconomy(
   const pause = options.pause ?? wait;
   bulkRunning = true;
   try {
-    const total = ECONOMY_CATEGORIES.length;
+    const categories = await discoverEconomyCategories(root, name, fetchImpl, pause);
+    const total = categories.length;
     for (let index = 0; index < total; index += 1) {
-      const entry = ECONOMY_CATEGORIES[index]!;
+      const entry = categories[index]!;
       if (index > 0) await pause(ECONOMY_REFRESH_GAP_MS);
       options.onStep?.({ league: name, category: entry.id, label: entry.label, index, total, snapshot: null });
       let snapshot: EconomySnapshot;

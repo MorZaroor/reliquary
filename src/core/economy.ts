@@ -1,22 +1,54 @@
-/** poe.ninja PoE 2 economy categories, in the order the site lists them. */
-export const ECONOMY_CATEGORIES = [
-  { id: "Currency", label: "Currency" },
-  { id: "Fragments", label: "Fragments" },
-  { id: "Abyss", label: "Abyssal bones" },
-  { id: "UncutGems", label: "Uncut gems" },
-  { id: "LineageSupportGems", label: "Lineage gems" },
-  { id: "Essences", label: "Essences" },
-  { id: "SoulCores", label: "Soul cores" },
-  { id: "Idols", label: "Idols" },
-  { id: "Runes", label: "Runes" },
-  { id: "Ritual", label: "Omens" },
-  { id: "Expedition", label: "Expedition" },
-  { id: "Delirium", label: "Liquid emotions" },
-  { id: "Breach", label: "Catalysts" },
-  { id: "Verisium", label: "Verisium" },
-] as const;
+export type EconomyKind = "exchange" | "stash";
 
-export type EconomyCategoryId = (typeof ECONOMY_CATEGORIES)[number]["id"];
+export interface EconomyCategory {
+  id: string;
+  label: string;
+  kind: EconomyKind;
+}
+
+/** Seed list used until a refresh discovers the live poe.ninja categories. */
+export const ECONOMY_CATEGORIES: EconomyCategory[] = [
+  { id: "Currency", label: "Currency", kind: "exchange" },
+  { id: "Fragments", label: "Fragments", kind: "exchange" },
+  { id: "Abyss", label: "Abyssal bones", kind: "exchange" },
+  { id: "UncutGems", label: "Uncut gems", kind: "exchange" },
+  { id: "LineageSupportGems", label: "Lineage gems", kind: "exchange" },
+  { id: "Essences", label: "Essences", kind: "exchange" },
+  { id: "SoulCores", label: "Soul cores", kind: "exchange" },
+  { id: "Idols", label: "Idols", kind: "exchange" },
+  { id: "Runes", label: "Runes", kind: "exchange" },
+  { id: "Ritual", label: "Omens", kind: "exchange" },
+  { id: "Expedition", label: "Expedition", kind: "exchange" },
+  { id: "Delirium", label: "Liquid emotions", kind: "exchange" },
+  { id: "Breach", label: "Catalysts", kind: "exchange" },
+  { id: "Verisium", label: "Verisium", kind: "exchange" },
+  { id: "Forgemarks", label: "Forgemarks & Bloodmarks", kind: "exchange" },
+  { id: "UniqueWeapons", label: "Unique weapons", kind: "stash" },
+  { id: "UniqueArmours", label: "Unique armours", kind: "stash" },
+  { id: "UniqueAccessories", label: "Unique accessories", kind: "stash" },
+  { id: "UniqueFlasks", label: "Unique flasks", kind: "stash" },
+  { id: "UniqueCharms", label: "Unique charms", kind: "stash" },
+  { id: "UniqueJewels", label: "Unique jewels", kind: "stash" },
+  { id: "UniqueSanctumRelics", label: "Unique relics", kind: "stash" },
+  { id: "UniqueTablets", label: "Unique tablets", kind: "stash" },
+  { id: "PrecursorTablets", label: "Precursor tablets", kind: "stash" },
+];
+
+/** Extra type names probed on refresh in case poe.ninja adds a category. */
+export const ECONOMY_PROBE_IDS = [
+  ...ECONOMY_CATEGORIES.map((entry) => entry.id),
+  "SkillGems",
+  "Vaal",
+  "Omens",
+  "Tablets",
+  "Waystones",
+  "UniqueMaps",
+  "UniqueRelics",
+];
+
+export type EconomyCategoryId = string;
+
+export const ECONOMY_ALL = "All";
 
 /** Sent while Refresh all walks the categories one at a time. */
 export interface EconomyRefreshStep {
@@ -52,12 +84,16 @@ export interface EconomyListing {
   pair: string | null;
   /** How many of this item one of `pair` buys. Below 1 means the item costs more than one. */
   pairRate: number | null;
+  baseType?: string | null;
+  corrupted?: boolean | null;
+  category?: string;
 }
 
 export interface EconomySnapshot {
   league: string;
   category: EconomyCategoryId;
   fetchedAt: string;
+  kind?: EconomyKind;
   /** Icons and names for divine, chaos, and the other currencies a value can be quoted in. */
   currencies: Record<string, EconomyCoin>;
   items: EconomyListing[];
@@ -71,8 +107,17 @@ export interface EconomyValue {
   receive: EconomyCoin;
 }
 
-export function economyCategory(id: string): (typeof ECONOMY_CATEGORIES)[number] | null {
-  return ECONOMY_CATEGORIES.find((entry) => entry.id === id) ?? null;
+export function economyCategory(id: string, categories: EconomyCategory[] = ECONOMY_CATEGORIES): EconomyCategory | null {
+  return categories.find((entry) => entry.id === id) ?? ECONOMY_CATEGORIES.find((entry) => entry.id === id) ?? null;
+}
+
+export function economyLabel(id: string, categories: EconomyCategory[] = ECONOMY_CATEGORIES): string {
+  if (id === ECONOMY_ALL) return "All categories";
+  return economyCategory(id, categories)?.label ?? id.replace(/([a-z])([A-Z])/g, "$1 $2");
+}
+
+export function economyKind(id: string, categories: EconomyCategory[] = ECONOMY_CATEGORIES): EconomyKind {
+  return economyCategory(id, categories)?.kind ?? (id.startsWith("Unique") || id === "PrecursorTablets" ? "stash" : "exchange");
 }
 
 const ICON_HOST = "https://web.poecdn.com";
@@ -125,10 +170,43 @@ export function economyValue(item: EconomyListing, currencies: Record<string, Ec
   return { payAmount: item.divine, pay: divine, receiveAmount: 1, receive };
 }
 
-/** Turns one poe.ninja exchange overview into the rows the Economy tab saves. */
-export function parseEconomy(league: string, category: string, payload: unknown, fetchedAt: string): EconomySnapshot {
-  const known = economyCategory(category);
-  if (!known) throw new Error("That economy category is not on poe.ninja.");
+function trendOf(spark: Record<string, unknown> | null): number[] {
+  return Array.isArray(spark?.data)
+    ? spark.data.filter((value): value is number => typeof value === "number" && Number.isFinite(value))
+    : [];
+}
+
+function parseStashLines(body: Record<string, unknown>, chaosPerDivine: number | null, category: string): EconomyListing[] {
+  const items: EconomyListing[] = [];
+  if (!Array.isArray(body.lines)) return items;
+  for (const row of body.lines) {
+    const line = record(row);
+    const name = typeof line?.name === "string" ? line.name : "";
+    const divine = finite(line?.primaryValue);
+    if (!name || divine == null) continue;
+    const spark = record(line?.sparkLine) ?? record(line?.sparkline);
+    items.push({
+      id: String(line?.itemId ?? line?.detailsId ?? line?.id ?? name),
+      name,
+      icon: economyIcon(line?.icon),
+      divine,
+      chaos: chaosPerDivine == null ? null : divine * chaosPerDivine,
+      volume: finite(line?.listingCount),
+      change: finite(spark?.totalChange),
+      trend: trendOf(spark),
+      pair: null,
+      pairRate: null,
+      baseType: typeof line?.baseType === "string" ? line.baseType : null,
+      corrupted: line?.corrupted === true,
+      category,
+    });
+  }
+  return items;
+}
+
+/** Turns one poe.ninja overview into the rows the Economy tab saves. */
+export function parseEconomy(league: string, category: string, payload: unknown, fetchedAt: string, kind?: EconomyKind): EconomySnapshot {
+  if (!category.trim()) throw new Error("That economy category is not on poe.ninja.");
   const body = record(payload) ?? {};
   const core = record(body.core) ?? {};
   const rates = record(core.rates) ?? {};
@@ -140,40 +218,43 @@ export function parseEconomy(league: string, category: string, payload: unknown,
       const item = record(row);
       const id = item?.id;
       const name = item?.name;
-      if (typeof id !== "string" || typeof name !== "string" || !name) continue;
-      names.set(id, { name, icon: economyIcon(item?.image) });
+      if ((typeof id !== "string" && typeof id !== "number") || typeof name !== "string" || !name) continue;
+      names.set(String(id), { name, icon: economyIcon(item?.image) });
     }
   };
   takeItems(core.items);
   takeItems(body.items);
   const currencies: Record<string, EconomyCoin> = {};
   for (const [id, coin] of names) currencies[id] = coin;
+  const firstLine = Array.isArray(body.lines) ? record(body.lines[0]) : null;
+  const resolvedKind = kind ?? economyKind(category);
+  const stashLike = resolvedKind === "stash" || Boolean(firstLine?.name && firstLine.primaryValue != null);
   const items: EconomyListing[] = [];
-  if (Array.isArray(body.lines)) {
+  if (stashLike) {
+    items.push(...parseStashLines(body, chaosPerDivine, category));
+  } else if (Array.isArray(body.lines)) {
     for (const row of body.lines) {
       const line = record(row);
       const id = line?.id;
       const divine = finite(line?.primaryValue);
-      const meta = typeof id === "string" ? names.get(id) : undefined;
-      if (typeof id !== "string" || !meta || divine == null) continue;
-      const spark = record(line?.sparkline);
-      const trend = Array.isArray(spark?.data)
-        ? spark.data.filter((value): value is number => typeof value === "number" && Number.isFinite(value))
-        : [];
+      const meta = typeof id === "string" || typeof id === "number" ? names.get(String(id)) : undefined;
+      if ((typeof id !== "string" && typeof id !== "number") || !meta || divine == null) continue;
+      const spark = record(line?.sparkline) ?? record(line?.sparkLine);
       const pair = typeof line?.maxVolumeCurrency === "string" ? line.maxVolumeCurrency : null;
       items.push({
-        id,
+        id: String(id),
         name: meta.name,
         icon: meta.icon,
         divine,
         chaos: chaosPerDivine == null ? null : divine * chaosPerDivine,
         volume: finite(line?.volumePrimaryValue),
         change: finite(spark?.totalChange),
-        trend,
+        trend: trendOf(spark),
         pair,
         pairRate: finite(line?.maxVolumeRate),
+        category,
       });
     }
   }
-  return { league, category: known.id, fetchedAt, currencies, items };
+  return { league, category, fetchedAt, kind: stashLike ? "stash" : "exchange", currencies, items };
 }

@@ -6,8 +6,12 @@ export const GUIDE_SECTIONS = [
   "Equipment",
   "Skill Gems",
   "Passive Tree",
+  "Atlas Tree",
   "Quest Rewards",
+  "Diff",
 ] as const;
+
+export type GearSet = "set1" | "set2" | "set3";
 
 function pathParts(url: URL): string[] {
   return url.pathname.split("/").filter(Boolean);
@@ -82,7 +86,7 @@ export interface TextBlock {
 
 export interface GearPiece {
   slot: string;
-  set: "set1" | "set2" | null;
+  set: GearSet | null;
   name: string;
   icon: string | null;
   unique: boolean;
@@ -124,8 +128,33 @@ export interface GuideVariant {
   skills: GuideSkill[];
   treeNotes: TextBlock[];
   trees: Array<{ label: string; tree: GuideTree }>;
+  atlasNotes: TextBlock[];
+  atlas: GuideAtlas | null;
   /** A picture of the tree as the guide site drew it, or the file that picture was saved to. */
   treeImage?: string | null;
+}
+
+export interface GuideAtlasTree {
+  label: string;
+  ids: string[];
+  nodes: GuideNode[];
+}
+
+export interface GuideAtlasChoice {
+  id: string;
+  name: string;
+  option: string;
+  detail: string;
+}
+
+export interface GuideAtlas {
+  trees: GuideAtlasTree[];
+  keystones: string[];
+  masters: string[];
+  /** Option picked on each allocated choice node, when the guide recorded one. */
+  choices?: GuideAtlasChoice[];
+  /** Node names copied from the guide page, when the tree itself could be read. */
+  names?: string[];
 }
 
 export interface GuideQuest {
@@ -150,4 +179,19 @@ export interface GuideDocument {
   weaknesses: string[];
   variants: GuideVariant[];
   quests: GuideQuest[];
+  /** Present after a refresh when a previous saved copy existed. */
+  diff?: GuideDiff | null;
+}
+
+export interface GuideDiffLine {
+  kind: "added" | "removed" | "changed";
+  path: string;
+  before?: string;
+  after?: string;
+}
+
+export interface GuideDiff {
+  comparedAt: string;
+  previousFetchedAt: string;
+  lines: GuideDiffLine[];
 }

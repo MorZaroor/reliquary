@@ -33,6 +33,8 @@ export interface Settings {
   liveSearches: LiveSearch[];
   inventoryWatch: InventoryWatchMode;
   inventoryDropThreshold: number;
+  /** Bag cells the user marked so they are never price-checked. Stored as `x,y`. */
+  inventoryIgnoredCells: string[];
   guides: SavedGuide[];
   activeGuideId: string | null;
 }
@@ -227,6 +229,7 @@ export const DEFAULT_SETTINGS: Settings = {
   liveSearches: [],
   inventoryWatch: "auto_map",
   inventoryDropThreshold: 2,
+  inventoryIgnoredCells: [],
   guides: [],
   activeGuideId: null,
 };

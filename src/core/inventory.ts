@@ -11,8 +11,27 @@ export function isInventoryCurrency(item: ItemSnapshot): boolean {
   return CURRENCY_CLASSES.has(klass) || /currency|fragment|waystone/i.test(klass);
 }
 
-export function shouldAutoPriceInventoryItem(item: ItemSnapshot): boolean {
-  return item.identified && !isInventoryCurrency(item);
+export function inventoryCellKey(x: number, y: number): string {
+  return `${x},${y}`;
+}
+
+export function itemOccupiesCell(item: ItemSnapshot, x: number, y: number): boolean {
+  return x >= item.x && x < item.x + Math.max(1, item.w) && y >= item.y && y < item.y + Math.max(1, item.h);
+}
+
+export function itemIsIgnored(item: ItemSnapshot, ignored: Iterable<string> | undefined): boolean {
+  const cells = ignored instanceof Set ? ignored : new Set(ignored ?? []);
+  if (!cells.size) return false;
+  for (let dy = 0; dy < Math.max(1, item.h); dy += 1) {
+    for (let dx = 0; dx < Math.max(1, item.w); dx += 1) {
+      if (cells.has(inventoryCellKey(item.x + dx, item.y + dy))) return true;
+    }
+  }
+  return false;
+}
+
+export function shouldAutoPriceInventoryItem(item: ItemSnapshot, ignored?: Iterable<string>): boolean {
+  return item.identified && !isInventoryCurrency(item) && !itemIsIgnored(item, ignored);
 }
 
 export function inventoryInstanceKey(item: ItemSnapshot): string {

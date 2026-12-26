@@ -1,4 +1,17 @@
-import type { GearPiece, GuideDocument, GuideNode, GuideQuest, GuideSkill, GuideTree, GuideVariant, TextBlock } from "./guides.js";
+import type { GearPiece, GearSet, GuideAtlas, GuideAtlasTree, GuideDocument, GuideNode, GuideQuest, GuideSkill, GuideTree, GuideVariant, TextBlock } from "./guides.js";
+
+const GEAR_SETS: GearSet[] = ["set1", "set2", "set3"];
+const ATLAS_TREES: Array<[string, string]> = [
+  ["mainTree", "Core atlas"],
+  ["breachTree", "Breach"],
+  ["expeditionTree", "Expedition"],
+  ["deliriumTree", "Delirium"],
+  ["ritualTree", "Ritual"],
+  ["bossTree", "Boss"],
+  ["pinnacleBossTree", "Pinnacle boss"],
+  ["abyssalTree", "Abyss"],
+  ["incursionTree", "Incursion"],
+];
 
 const SLOT_LABELS: Record<string, string> = {
   mainHand: "Weapon",
@@ -173,8 +186,8 @@ function gearFrom(equipment: Record<string, unknown> | null): { pieces: GearPiec
     const slot = record(equipment[key]);
     if (!slot) continue;
     const label = SLOT_LABELS[key] ?? key;
-    if (slot.set1 || slot.set2) {
-      for (const set of ["set1", "set2"] as const) {
+    if (GEAR_SETS.some((set) => slot[set])) {
+      for (const set of GEAR_SETS) {
         const piece = pieceFrom(label, set, record(slot[set]));
         if (piece) pieces.push(piece);
       }
@@ -229,6 +242,34 @@ function treeFrom(value: unknown): GuideTree {
     .filter((node): node is GuideNode => node != null);
   const ids = list(row?.selectedSlugs).map((slug) => text(slug).replace(/^node-/, "")).filter(Boolean);
   return { nodes, allocated: ids.length, ids };
+}
+
+function atlasIds(value: unknown): string[] {
+  return list(record(value)?.selectedSlugs).map((slug) => text(slug).replace(/^node-/, "")).filter(Boolean);
+}
+
+function atlasFrom(value: unknown): GuideAtlas | null {
+  const row = record(value);
+  if (!row) return null;
+  const trees: GuideAtlasTree[] = [];
+  for (const [key, label] of ATLAS_TREES) {
+    const ids = atlasIds(row[key]);
+    if (!ids.length) continue;
+    trees.push({ label, ids, nodes: ids.map((id) => ({ name: id, kind: "Atlas", icon: null, lines: [] })) });
+  }
+  const choices = list(row.keystoneNodes).flatMap((entry) => {
+    const node = record(entry);
+    const name = text(node?.nodeName) || text(node?.name) || text(entry);
+    if (!name) return [];
+    const id = text(node?.nodeSlug).replace(/^node-/, "");
+    const option = text(node?.selectionName);
+    const detail = text(node?.selectionDescription);
+    return [{ id, name, option, detail }];
+  });
+  const keystones = choices.map((choice) => choice.name);
+  const masters = list(row.masters).map((entry) => text(record(entry)?.name) || text(record(entry)?.id) || text(entry)).filter(Boolean);
+  if (!trees.length && !keystones.length && !masters.length) return null;
+  return { trees, keystones, masters, choices: choices.filter((choice) => choice.option || choice.detail) };
 }
 
 function requirementsFrom(value: unknown): GuideVariant["requirements"] {
@@ -292,6 +333,7 @@ export function parseMobalyticsDocument(source: unknown, url: string, fetchedAt:
     const equipmentBlock = children.find((block) => block?.__typename === "Poe2DocumentUgWidgetEquipmentV1");
     const gemBlock = children.find((block) => block?.__typename === "Poe2DocumentUgWidgetSkillGemsV1");
     const treeBlock = children.find((block) => block?.__typename === "Poe2DocumentUgWidgetPassiveTreeV1");
+    const atlasBlock = children.find((block) => block?.__typename === "Poe2DocumentUgWidgetAtlasTreeV1");
     const build = buildById.get(id);
     const gear = gearFrom(record(build?.equipment));
     const skillGems = record(build?.skillGems);
@@ -301,6 +343,7 @@ export function parseMobalyticsDocument(source: unknown, url: string, fetchedAt:
         ["Main", treeFrom(passive?.mainTree)],
         ["Weapon set 1", treeFrom(passive?.set1Tree)],
         ["Weapon set 2", treeFrom(passive?.set2Tree)],
+        ["Weapon set 3", treeFrom(passive?.set3Tree)],
         ["Ascendancy", treeFrom(passive?.ascendancyTree)],
       ] as Array<[string, GuideTree]>
     )
@@ -317,6 +360,8 @@ export function parseMobalyticsDocument(source: unknown, url: string, fetchedAt:
       skills: skillsFrom(skillGems?.gems),
       treeNotes: widgetNotes(treeBlock, "descriptionPoe2PassiveTree"),
       trees,
+      atlasNotes: widgetNotes(atlasBlock, "descriptionPoe2AtlasTree"),
+      atlas: atlasFrom(build?.atlasTree),
     });
   }
   const overviewBlock = [...blocks.values()].find(

@@ -5,6 +5,7 @@ release/
 *.log
 .DS_Store
 native/reader/reliquary-reader
+.tools/
 user-data/
 .env
 .env.*

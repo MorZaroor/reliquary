@@ -28,6 +28,7 @@ test("bulk items choose a ninja category and gear does not", () => {
   assert.equal(ninjaCategory({ name: "Djinn Barya", baseType: "Djinn Barya", itemClass: "Sanctum", rarity: "Normal", icon: "currency" }), null);
   assert.equal(ninjaCategory({ name: "Inscribed Ultimatum", baseType: "Inscribed Ultimatum", itemClass: "Ultimatum", rarity: "Normal", icon: "currency" }), null);
   assert.equal(ninjaCategory({ name: "Honour Collar", baseType: "Amber Amulet", itemClass: "Amulets", rarity: "Rare", icon: "gear" }), null);
+  assert.equal(ninjaCategory({ name: "Crimson Iron", baseType: "Crimson Iron", itemClass: "StackableCurrency", rarity: "Currency", icon: "currency" }), "Forgemarks");
 });
 
 test("an item poe.ninja does not list is priced with a trade search", async () => {

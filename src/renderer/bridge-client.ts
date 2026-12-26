@@ -36,6 +36,18 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
       await app.forceInventoryCheck();
       return app.getState();
     },
+    async priceInventory(mode) {
+      await app.priceInventory(mode);
+      return app.getState();
+    },
+    async priceInventoryItem(instanceId) {
+      await app.priceInventoryItem(instanceId);
+      return app.getState();
+    },
+    async refreshKnownUniques() {
+      await app.refreshKnownUniques();
+      return app.getState();
+    },
     async select(ids, mode) {
       app.select(ids, mode);
       return app.getState();
@@ -130,6 +142,9 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
     async readPassiveTree() {
       throw new Error("The passive tree loads in the Reliquary window.");
     },
+    async readAtlasTree() {
+      throw new Error("The atlas tree loads in the Reliquary window.");
+    },
     async readClassBackdrop() {
       return null;
     },
@@ -139,11 +154,21 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
     async readEconomy() {
       throw new Error("Economy prices load in the Reliquary window.");
     },
+    async readAllEconomy() {
+      return [];
+    },
+    async readEconomyCategories() {
+      const { ECONOMY_CATEGORIES } = await import("../core/economy.js");
+      return ECONOMY_CATEGORIES;
+    },
     async refreshEconomy() {
       throw new Error("Economy prices load in the Reliquary window.");
     },
     async refreshAllEconomy() {
       throw new Error("Economy prices load in the Reliquary window.");
+    },
+    async readGuideDiff() {
+      return null;
     },
     async readEconomyItems() {
       return {};

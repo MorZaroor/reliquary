@@ -13,9 +13,12 @@ import { buildTradeQuery } from "../pricing/match.js";
 import { resolveStrategy } from "../core/strategy.js";
 import { fetchGuideDocument } from "./guideFetch.js";
 import { saveGuideBuild } from "./buildExport.js";
-import { deleteGuide, readGuide, writeGuide } from "./guideStore.js";
-import { readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
+import { deleteGuide, readGuide, readPreviousGuide, writeGuide } from "./guideStore.js";
+import { readAllSavedEconomy, readEconomyCategories, readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
+import { diffGuides } from "../core/guideDiff.js";
+import { ECONOMY_ALL } from "../core/economy.js";
 import { readEconomyItems } from "./economyItems.js";
+import { readAtlasTree } from "./atlasTreeStore.js";
 import { readClassBackdrop, readGroupRing, readPassiveTree } from "./passiveTreeStore.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
 import { LinuxReaderSource } from "../reader/linuxSource.js";
@@ -310,6 +313,15 @@ async function handle(event: IpcMainInvokeEvent, method: string, payload?: unkno
     case "forceInventoryCheck":
       await ledger.forceInventoryCheck();
       return ledger.getState();
+    case "priceInventory":
+      await ledger.priceInventory(payload === "all" ? "all" : "unpriced");
+      return ledger.getState();
+    case "priceInventoryItem":
+      await ledger.priceInventoryItem(String(payload ?? ""));
+      return ledger.getState();
+    case "refreshKnownUniques":
+      await ledger.refreshKnownUniques();
+      return ledger.getState();
     case "select": {
       const body = payload as { ids: string[]; mode?: "replace" | "toggle" };
       ledger.select(body.ids, body.mode);
@@ -393,38 +405,69 @@ async function handle(event: IpcMainInvokeEvent, method: string, payload?: unkno
       return;
     case "readGuide":
       return readGuide(dataRoot, String(payload ?? ""));
+    case "readGuideDiff": {
+      const id = String(payload ?? "");
+      const current = readGuide(dataRoot, id);
+      const previous = readPreviousGuide(dataRoot, id);
+      if (!current || !previous) return null;
+      return diffGuides(previous, current);
+    }
     case "readPassiveTree":
       return readPassiveTree(dataRoot);
+    case "readAtlasTree":
+      return readAtlasTree(dataRoot);
     case "readClassBackdrop":
       return readClassBackdrop(dataRoot, String(payload ?? ""));
     case "readGroupRing":
       return readGroupRing(dataRoot);
     case "readEconomy": {
       const body = payload as { league?: string; category?: string } | null;
-      return readSavedEconomy(dataRoot, String(body?.league ?? ""), String(body?.category ?? ""));
+      const league = String(body?.league ?? "");
+      const category = String(body?.category ?? "");
+      if (category === ECONOMY_ALL) {
+        const snapshots = await readAllSavedEconomy(dataRoot, league);
+        if (!snapshots.length) return null;
+        return {
+          league,
+          category: ECONOMY_ALL,
+          fetchedAt: snapshots.map((entry) => entry.fetchedAt).sort().at(-1) ?? new Date().toISOString(),
+          currencies: Object.assign({}, ...snapshots.map((entry) => entry.currencies)),
+          items: snapshots.flatMap((entry) => entry.items.map((item) => ({ ...item, category: item.category ?? entry.category }))),
+        };
+      }
+      return readSavedEconomy(dataRoot, league, category);
     }
+    case "readAllEconomy":
+      return readAllSavedEconomy(dataRoot, String(payload ?? ""));
+    case "readEconomyCategories":
+      return readEconomyCategories(dataRoot, String(payload ?? ""));
     case "refreshEconomy": {
       const body = payload as { league?: string; category?: string } | null;
-      return refreshSavedEconomy(dataRoot, String(body?.league ?? ""), String(body?.category ?? ""));
+      const snapshot = await refreshSavedEconomy(dataRoot, String(body?.league ?? ""), String(body?.category ?? ""));
+      await ledger.applyMarketPrices();
+      return snapshot;
     }
     case "refreshAllEconomy": {
       const body = payload as { league?: string } | null;
       const sender = event.sender;
-      return refreshAllSavedEconomy(dataRoot, String(body?.league ?? ""), {
+      const total = await refreshAllSavedEconomy(dataRoot, String(body?.league ?? ""), {
         onStep: (step) => {
           if (!sender.isDestroyed()) sender.send("reliquary:economy", step);
         },
       });
+      await ledger.applyMarketPrices();
+      return total;
     }
     case "readEconomyItems":
       return readEconomyItems(dataRoot);
     case "fetchGuide": {
       const body = payload as { id?: string; url?: string } | null;
       const id = String(body?.id ?? "");
+      const previous = readGuide(dataRoot, id);
       const document = await fetchGuideDocument(String(body?.url ?? ""), windowRef);
       writeGuide(dataRoot, id, document);
       void readPassiveTree(dataRoot, true).catch(() => undefined);
-      return document;
+      return previous ? { ...document, diff: diffGuides(previous, document) } : document;
     }
     case "deleteGuide":
       deleteGuide(dataRoot, String(payload ?? ""));
@@ -510,6 +553,7 @@ app.whenReady().then(async () => {
     tradeLinks: attachTradeLinks,
     ensureTradeLogin,
     waitForTrade: acquireTrade,
+    marketSnapshots: (league) => readAllSavedEconomy(dataRoot, league),
   });
   configureTradeGate({
     parent: () => windowRef,

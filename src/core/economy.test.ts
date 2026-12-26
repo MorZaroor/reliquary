@@ -29,6 +29,7 @@ test("an exchange overview becomes searchable prices", () => {
     trend: [],
     pair: null,
     pairRate: null,
+    category: "Currency",
   });
   assert.equal(snapshot.items[1]?.chaos, 5);
   assert.equal(snapshot.items[1]?.change, -3);
@@ -81,4 +82,18 @@ test("the value column is the busiest trade, expensive or cheap", () => {
   assert.equal(chaos?.receiveAmount, 10.28);
   assert.equal(chaos?.receive.icon, "https://web.poecdn.com/gen/image/chaos.png");
   assert.deepEqual(snapshot.items[0]?.trend, [1, 25]);
+});
+
+test("a unique stash overview keeps the base type and corruption", () => {
+  const snapshot = parseEconomy("Forbidden Rites", "UniqueAccessories", {
+    core: { rates: { chaos: 8 } },
+    lines: [
+      { name: "Headhunter", baseType: "Leather Belt", corrupted: false, primaryValue: 12, listingCount: 4, sparkLine: { totalChange: 2 } },
+    ],
+  }, "2026-12-11T06:00:00.000Z", "stash");
+  assert.equal(snapshot.kind, "stash");
+  assert.equal(snapshot.items[0]?.name, "Headhunter");
+  assert.equal(snapshot.items[0]?.baseType, "Leather Belt");
+  assert.equal(snapshot.items[0]?.corrupted, false);
+  assert.equal(snapshot.items[0]?.chaos, 96);
 });

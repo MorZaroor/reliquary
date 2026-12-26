@@ -13,7 +13,9 @@ import type {
   Strategy,
   Toast,
 } from "../core/types.js";
-import { capHistory, diffInventory, quoteForItem, shouldAutoPriceInventoryItem } from "../core/inventory.js";
+import { capHistory, diffInventory, isInventoryCurrency, quoteForItem, shouldAutoPriceInventoryItem } from "../core/inventory.js";
+import { buildMarketBook, cachedUniqueQuote, isUniqueItem, itemOnCurrencyTab, marketQuoteFor, uniqueCacheKey, uniqueCacheStale } from "../core/market.js";
+import type { EconomySnapshot } from "../core/economy.js";
 import { withPriceKey } from "../core/fingerprint.js";
 import { DEFAULT_INVENTORY_STATE, DEFAULT_SETTINGS } from "../core/types.js";
 import type { Pricer } from "../pricing/pricer.js";
@@ -23,6 +25,7 @@ import type { StashSource } from "../reader/source.js";
 export interface LeagueVault {
   snapshot: StashSnapshot | null;
   prices: Record<string, PriceQuote>;
+  uniquePrices?: Record<string, PriceQuote>;
 }
 
 export interface Persist {
@@ -38,6 +41,10 @@ export interface ReliquaryApp {
   updateSettings(patch: Partial<Settings>): Promise<void>;
   scanNow(): Promise<void>;
   forceInventoryCheck(): Promise<void>;
+  priceInventory(mode: "all" | "unpriced"): Promise<void>;
+  priceInventoryItem(instanceId: string): Promise<void>;
+  applyMarketPrices(): Promise<void>;
+  refreshKnownUniques(): Promise<void>;
   select(ids: string[], mode?: "replace" | "toggle"): void;
   enqueueSelected(strategy?: Strategy): Promise<void>;
   enqueueItems(ids: string[], strategy?: Strategy): Promise<void>;
@@ -64,6 +71,8 @@ export interface CreateAppOptions {
   ensureTradeLogin?: () => Promise<boolean>;
   /** Waits while trade verification (e.g. Cloudflare) is in progress. */
   waitForTrade?: () => Promise<void>;
+  /** Saved poe.ninja snapshots for the current league, used to price exchange items and uniques. */
+  marketSnapshots?: (league: string) => Promise<import("../core/economy.js").EconomySnapshot[]>;
 }
 
 function tabKey(path: string[], name: string): string {
@@ -74,17 +83,21 @@ function isLiveIndex(snapshot: StashSnapshot | null): boolean {
   return !!snapshot && snapshot.tabs.length >= 8 && snapshot.tabs.some((tab) => !!tab.color);
 }
 
-function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSnapshot): StashSnapshot {
+export function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSnapshot): StashSnapshot {
   if (!previous || !isLiveIndex(previous) || !isLiveIndex(incoming)) {
     if (previous && isLiveIndex(previous) && !isLiveIndex(incoming)) return previous;
     return incoming;
   }
   const prevByKey = new Map(previous.tabs.map((tab) => [tabKey(tab.path, tab.name), tab]));
-  const tabs = incoming.tabs.map((tab) => {
+  const incomingTabs = incoming.tabs.map((tab) => {
     const old = prevByKey.get(tabKey(tab.path, tab.name));
     if (tab.scanned || !old?.scanned) return tab;
     return { ...tab, scanned: true, cols: old.cols || tab.cols, rows: old.rows || tab.rows };
   });
+  const incomingKeys = new Set(incomingTabs.map((tab) => tabKey(tab.path, tab.name)));
+  // The live stash list does not include fragment pages. Keep pages already read this session.
+  const retainedPages = previous.tabs.filter((tab) => tab.kind === "page" && !incomingKeys.has(tabKey(tab.path, tab.name)));
+  const tabs = [...incomingTabs, ...retainedPages];
   const scannedNow = new Set(
     incoming.tabs.filter((tab) => tab.scanned).map((tab) => tabKey(tab.path, tab.name)),
   );
@@ -136,6 +149,8 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
   let cancel = false;
   let activeAbort: AbortController | null = null;
   let seen: StashSnapshot | null = null;
+  let uniquePrices: Record<string, PriceQuote> = {};
+  let marketBook = buildMarketBook([]);
   const listeners = new Set<(state: AppState) => void>();
   const sampleReader = new FixtureSource(() => state.settings.league);
   const activeReader = () => (state.sample ? sampleReader : options.reader);
@@ -192,6 +207,8 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     const vault = await options.persist.load(league);
     state.snapshot = await stampTradeLinks(vault.snapshot);
     state.prices = vault.prices;
+    uniquePrices = vault.uniquePrices ?? {};
+    await applyMarketPrices();
     state.dirty = false;
     state.removed = [];
     state.lastScanAt = vault.snapshot?.capturedAt ?? null;
@@ -204,7 +221,72 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     await options.persist.save(state.settings.league, {
       snapshot: state.snapshot,
       prices: state.prices,
+      uniquePrices,
     });
+  }
+
+  async function loadMarket(): Promise<void> {
+    if (!options.marketSnapshots) {
+      marketBook = buildMarketBook([]);
+      return;
+    }
+    try {
+      marketBook = buildMarketBook(await options.marketSnapshots(state.settings.league));
+    } catch {
+      marketBook = buildMarketBook([]);
+    }
+  }
+
+  function quoteFromMarket(item: ItemSnapshot): PriceQuote | null {
+    const live = marketQuoteFor(item, marketBook);
+    if (live) return live;
+    if (isUniqueItem(item)) return cachedUniqueQuote(item, uniquePrices, now());
+    return null;
+  }
+
+  function applyQuotes(items: ItemSnapshot[]): boolean {
+    let changed = false;
+    const next = { ...state.prices };
+    for (const item of items) {
+      const quote = quoteFromMarket(item);
+      if (!quote) continue;
+      const current = next[item.priceKey];
+      if (current && current.amount === quote.amount && current.pricedAt === quote.pricedAt && current.note === quote.note) continue;
+      next[item.priceKey] = quote;
+      changed = true;
+    }
+    if (changed) state.prices = next;
+    return changed;
+  }
+
+  async function applyMarketPrices(): Promise<void> {
+    await loadMarket();
+    const items = [...(state.snapshot?.items ?? []), ...(state.inventory.snapshot?.items ?? [])];
+    const changed = applyQuotes(items);
+    const staleUniques = (state.snapshot?.items ?? []).filter((item) => isUniqueItem(item) && !marketQuoteFor(item, marketBook) && uniqueCacheStale(item, uniquePrices, now()));
+    if (changed) await persistCurrent();
+    if (state.mode !== "fixture" && !state.sample && staleUniques.length) await enqueueMarketUniques(staleUniques);
+  }
+
+  async function enqueueMarketUniques(items: ItemSnapshot[]): Promise<void> {
+    const pending = new Set(state.queue.filter((job) => job.status === "waiting" || job.status === "running").map((job) => job.instanceId));
+    const fresh = items.filter((item) => !pending.has(item.instanceId));
+    if (!fresh.length) return;
+    if (options.ensureTradeLogin) {
+      const signedIn = await options.ensureTradeLogin();
+      if (!signedIn) return;
+      state.authed = true;
+    }
+    const jobs: QueueJob[] = fresh.map((item) => ({
+      id: `q-unique-${item.instanceId}-${now()}`,
+      instanceId: item.instanceId,
+      name: item.name,
+      strategy: "trade_simple",
+      status: "waiting",
+    }));
+    state.queue = [...state.queue.filter((job) => job.status !== "done" && job.status !== "stopped"), ...jobs];
+    emit();
+    await pump();
   }
 
   async function apply(snapshot: StashSnapshot, message: string): Promise<void> {
@@ -223,6 +305,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     state.lastScanAt = stamped.capturedAt;
     state.selectedIds = state.selectedIds.filter((id) => stamped.items.some((item) => item.instanceId === id));
     await persistCurrent();
+    await applyMarketPrices();
     if (message === "Scan finished" && isLiveIndex(snapshot) && readNow.length === 0) {
       notify("The page open in game is not read yet. Open that stash page, then scan. Nothing was switched.");
       return;
@@ -343,13 +426,14 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     return true;
   }
 
-  async function enqueueInventoryItems(items: ItemSnapshot[]) {
+  async function enqueueInventoryItems(items: ItemSnapshot[], force = false) {
     if (!items.length) return;
     const pending = new Set(
       state.queue.filter((job) => job.status === "waiting" || job.status === "running").map((job) => job.instanceId),
     );
     const chosen = state.settings.defaultStrategy;
-    const fresh = items.filter((item) => shouldAutoPriceInventoryItem(item) && !pending.has(item.instanceId) && !inventoryPriceIsUsable(item));
+    const ignored = state.settings.inventoryIgnoredCells ?? [];
+    const fresh = items.filter((item) => shouldAutoPriceInventoryItem(item, ignored) && !pending.has(item.instanceId) && (force || !inventoryPriceIsUsable(item)));
     if (!fresh.length) return;
     const needsTrade = fresh.some((item) => resolveStrategy(item, chosen) !== "ninja");
     if (needsTrade && options.ensureTradeLogin) {
@@ -434,7 +518,47 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
       return true;
     });
     emit();
-    if (newItems.length) await enqueueInventoryItems(newItems);
+    await applyMarketPrices();
+    if (!forceRun && newItems.length) await enqueueInventoryItems(newItems);
+  }
+
+  async function priceInventory(mode: "all" | "unpriced") {
+    const ignored = state.settings.inventoryIgnoredCells ?? [];
+    const items = (state.inventory.snapshot?.items ?? []).filter((item) => {
+      if (!shouldAutoPriceInventoryItem(item, ignored)) return false;
+      if (mode === "unpriced") return !inventoryPriceIsUsable(item);
+      return true;
+    });
+    await enqueueInventoryItems(items, mode === "all");
+  }
+
+  async function priceInventoryItem(instanceId: string) {
+    const item = state.inventory.snapshot?.items.find((entry) => entry.instanceId === instanceId)
+      ?? state.inventory.removedHistory.find((entry) => entry.instanceId === instanceId);
+    if (!item || !item.identified || isInventoryCurrency(item)) return;
+    const pending = new Set(
+      state.queue.filter((job) => job.status === "waiting" || job.status === "running").map((job) => job.instanceId),
+    );
+    if (pending.has(item.instanceId)) return;
+    const chosen = state.settings.defaultStrategy;
+    if (resolveStrategy(item, chosen) !== "ninja" && options.ensureTradeLogin) {
+      const signedIn = await options.ensureTradeLogin();
+      if (!signedIn) return;
+      state.authed = true;
+    }
+    state.queue = [
+      {
+        id: `q-inv-${item.instanceId}-${now()}`,
+        instanceId: item.instanceId,
+        name: item.name,
+        strategy: resolveStrategy(item, chosen),
+        status: "waiting",
+        lane: "inventory",
+      },
+      ...state.queue.filter((job) => job.status !== "done" && job.status !== "stopped"),
+    ];
+    emit();
+    await pump();
   }
 
   async function pump(): Promise<void> {
@@ -478,6 +602,10 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
           });
           if (cancel) break;
           state.prices = { ...state.prices, [item.priceKey]: quote };
+          if (isUniqueItem(item)) {
+            uniquePrices = { ...uniquePrices, [uniqueCacheKey(item)]: quote };
+            applyQuotes([...(state.snapshot?.items ?? []), ...(state.inventory.snapshot?.items ?? [])]);
+          }
           job.status = "done";
           job.error = undefined;
           await persistCurrent();
@@ -554,6 +682,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
         if (state.inventory.message?.startsWith("Auto watch is idle")) state.inventory.message = null;
       }
       if (state.settings.league !== previousLeague) await hydrate(state.settings.league);
+      else if (patch.inventoryIgnoredCells) emit();
       if (timer) {
         clearInterval(timer);
         timer = setInterval(() => void tick(), state.settings.pollIntervalMs);
@@ -562,6 +691,22 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     },
     scanNow,
     forceInventoryCheck: () => inventoryTick(true),
+    priceInventory,
+    priceInventoryItem,
+    applyMarketPrices,
+    async refreshKnownUniques() {
+      await applyMarketPrices();
+      const seen = new Set<string>();
+      const items = (state.snapshot?.items ?? []).filter((item) => {
+        if (!isUniqueItem(item)) return false;
+        const key = uniqueCacheKey(item);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      await enqueueMarketUniques(items);
+      await applyMarketPrices();
+    },
     select(ids, mode = "replace") {
       if (mode === "toggle") {
         const next = new Set(state.selectedIds);
@@ -584,9 +729,20 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
       const pending = new Set(
         state.queue.filter((job) => job.status === "waiting" || job.status === "running").map((job) => job.instanceId),
       );
-      const items = (state.snapshot?.items ?? []).filter((item) => wanted.has(item.instanceId) && !pending.has(item.instanceId));
+      const tabs = state.snapshot?.tabs ?? [];
+      const items = (state.snapshot?.items ?? []).filter((item) => {
+        if (!wanted.has(item.instanceId) || pending.has(item.instanceId)) return false;
+        if (itemOnCurrencyTab(item, tabs)) return false;
+        const market = quoteFromMarket(item);
+        if (market) {
+          state.prices = { ...state.prices, [item.priceKey]: market };
+          return false;
+        }
+        return true;
+      });
       if (!items.length) {
-        notify(ids.length ? "Those items are already waiting in the price queue." : "Select at least one item in the vault.");
+        await persistCurrent();
+        notify(ids.length ? "Those items are already priced from economy data, on the currency tab, or waiting in the queue." : "Select at least one item in the vault.");
         emit();
         return;
       }
@@ -654,5 +810,5 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
 }
 
 export function emptyVault(): LeagueVault {
-  return { snapshot: null, prices: {} };
+  return { snapshot: null, prices: {}, uniquePrices: {} };
 }

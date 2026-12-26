@@ -87,6 +87,13 @@ nav button.child { margin-left: 0.75rem; width: calc(100% - 0.75rem); }
 .special-board .cell { padding: 0; z-index: 1; }
 .special-overflow { display: flex; flex-wrap: wrap; gap: 4px; }
 .special-overflow .cell { position: relative; padding: 0; }
+.fragment-board { gap: 0.55rem; }
+.fragment-board .board-fit { display: flex; justify-content: center; align-items: flex-start; overflow: hidden; }
+.fragment-types { flex-wrap: nowrap; }
+.fragment-types button { min-width: 0; padding: 0.35rem 0.45rem; font-size: 0.82rem; }
+.fragment-empty { margin: 1.2rem 0.2rem; }
+.fragment-slots { margin: 0 auto; }
+.fragment-slots .slot { border-radius: 4px; }
 .cell { position: absolute; overflow: hidden; display: flex; padding: 0; font-size: 0.68rem; }
 .cell.unpriced { border-color: #e15b4c; box-shadow: inset 0 0 0 1px #e15b4c; }
 .cell.has-face .art { position: absolute; inset: 2px 2px 26px; width: auto; height: auto; z-index: 0; }
@@ -139,6 +146,16 @@ h2 .tablet-glyph, .item-name .tablet-glyph { display: inline-block; width: 28px;
 .hover-card p { margin: 0.15rem 0; }
 .hover-card ul { margin: 0.45rem 0 0; padding-left: 1rem; }
 .hover-card li { margin: 0.15rem 0; }
+.atlas-hover { max-height: 520px; }
+.atlas-choice { margin-top: 0.55rem; padding-top: 0.45rem; border-top: 1px solid #4a3e30; }
+.atlas-choice p { color: #b3a38e; }
+.atlas-choice strong { display: block; color: #f0d7a4; }
+.atlas-options { margin: 0.45rem 0 0; padding: 0; list-style: none; }
+.atlas-options li { display: grid; grid-template-columns: 1.2rem 1fr; gap: 0.15rem 0.35rem; margin: 0.3rem 0; color: #cbbba6; }
+.atlas-options li span { color: #8d7d68; }
+.atlas-options li p { margin: 0; grid-column: 2; }
+.atlas-options li.chosen, .atlas-options li.chosen span { color: #f0d7a4; }
+.atlas-choice-missing { margin-top: 0.45rem; color: #d7b48a; }
 .tier { display: inline-block; min-width: 1.4rem; margin-right: 0.35rem; color: #e6c48a; font-size: 0.75rem; }
 .mod-groups { margin-top: 0.45rem; }
 .mod-group + .mod-group { margin-top: 0.45rem; }
@@ -197,7 +214,12 @@ button.wip, button.wip:disabled { opacity: 0.55; cursor: not-allowed; border-sty
 .inventory-stage { display: flex; gap: 0.9rem; align-items: stretch; min-width: 0; }
 .inventory-grid { display: grid; gap: 2px; background: #3a3128; border: 1px solid #4a3e30; width: max-content; padding: 2px; position: relative; flex: none; }
 .inventory-grid.scanning { outline: 2px solid #e6c48a; outline-offset: 2px; }
+.inventory-grid.editing { outline: 2px solid #8d8274; outline-offset: 2px; user-select: none; }
 .inventory-cell { background: #1a1612; border: 1px solid #3b3126; }
+.inventory-cell.ignored, .inventory-item.ignored { filter: grayscale(1); opacity: 0.38; }
+.inventory-item.editing { pointer-events: none; }
+.inventory-item-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; margin-top: 0.75rem; }
+.inventory-stats .trade-search { margin-top: 0; }
 .inventory-item { position: relative; overflow: hidden; padding: 0; background: #1a1612; border: 1px solid #6d5a3e; min-width: 0; min-height: 0; }
 .inventory-item .art { position: absolute; inset: 2px 2px 28px; z-index: 0; }
 .inventory-item .art b { top: 1px; right: 2px; bottom: auto; font-size: 11px; }
@@ -233,7 +255,6 @@ button.wip, button.wip:disabled { opacity: 0.55; cursor: not-allowed; border-sty
 .inventory-list .inv-list-price { color: #fff8ee; font-weight: 700; white-space: nowrap; }
 .inventory-side { display: flex; flex-direction: column; gap: 0.8rem; position: sticky; top: 0.6rem; max-height: calc(100vh - 5rem); overflow: auto; background: none; border: 0; padding: 0; }
 .inventory-stats, .inventory-side .queue { background: #211c17; border: 1px solid #6d5a3e; border-radius: 8px; padding: 0.8rem; }
-.inventory-stats .trade-search { margin-top: 0.75rem; }
 .inventory-side .queue { background: #1a211c; border-color: #3e5648; }
 .inventory-side h2 { font-size: 1.15rem; }
 .inventory-history h3 { margin: 0; font-size: 0.95rem; }
@@ -339,10 +360,17 @@ button.wip, button.wip:disabled { opacity: 0.55; cursor: not-allowed; border-sty
 .economy-head h2 { font-size: 1.6rem; }
 .economy-head p { margin: 0.15rem 0 0; }
 .economy-bar { display: flex; gap: 0.7rem; align-items: center; }
-.economy-bar input { flex: 1; min-width: 12rem; }
+.economy-search { position: relative; display: block; width: 16rem; max-width: 100%; }
+.economy-search input { width: 100%; padding-right: 1.8rem; }
+.economy-clear {
+  position: absolute; right: 0.2rem; top: 50%; transform: translateY(-50%);
+  border: 0; background: transparent; padding: 0.15rem 0.4rem; color: #cbbba4; line-height: 1;
+}
 .economy-error { margin: 0; color: #e7a098; }
 .economy-scroll { overflow: auto; max-height: calc(100vh - 220px); }
 .economy-table th { position: sticky; top: 0; background: #1d1914; z-index: 1; white-space: nowrap; }
+.economy-table tbody tr:not(.economy-spacer) { height: 45px; }
+.economy-spacer td { padding: 0; border: 0; }
 .economy-table th button { background: transparent; border: 0; padding: 0; color: #e6c48a; }
 .economy-table td.num, .economy-table th.num { text-align: right; }
 .economy-name { cursor: default; }
@@ -370,6 +398,12 @@ button.wip, button.wip:disabled { opacity: 0.55; cursor: not-allowed; border-sty
 .economy-directions { color: #a89880; font-size: 0.85rem; }
 .economy-hover-trade { display: flex; align-items: center; gap: 0.45rem; margin: 0.55rem 0 0.2rem; padding-top: 0.45rem; border-top: 1px solid #4a3e30; }
 .economy-hover-trade .economy-coin { margin-right: 0; }
+.guide-diff { display: flex; flex-direction: column; gap: 0.7rem; }
+.guide-diff-line { background: #1a1612; border: 1px solid #3b3126; border-radius: 6px; padding: 0.55rem 0.7rem; }
+.guide-diff-line.added { border-color: #6f8f5a; }
+.guide-diff-line.removed { border-color: #a15b52; }
+.guide-diff-line.changed { border-color: #8a6232; }
+.guide-diff-line pre { margin: 0.35rem 0 0; white-space: pre-wrap; color: #d7c4a3; font: inherit; }
 @media (max-width: 1100px) {
   .workspace, .settings, .inventory-layout, .economy-page { grid-template-columns: 1fr; }
   .workspace { grid-template-rows: auto minmax(0, 1fr) auto; }

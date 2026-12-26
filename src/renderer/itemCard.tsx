@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { formatAmount } from "../core/format";
 import { isInventoryCurrency, quoteForItem } from "../core/inventory";
+import { isCurrencyTabName } from "../core/market";
 import type { ItemLine, ItemSnapshot, LineGroup, PriceQuote } from "../core/types";
 import { itemArt } from "./itemIcons";
 
@@ -114,7 +115,7 @@ export function itemPriceFace(item: ItemSnapshot, prices: Record<string, PriceQu
   if (quote && quote.linesSkipped.length === 0) {
     return { kind: "price", amount: formatAmount(quote.amount), currency: quote.currency };
   }
-  if (isInventoryCurrency(item)) return null;
+  if (isInventoryCurrency(item) || isCurrencyTabName(item.tabName)) return null;
   if (!item.identified) return { kind: "tag", text: "ID first" };
   return { kind: "tag", text: "Unpriced" };
 }
@@ -151,12 +152,14 @@ export function StashCell({
   onHover: (x: number, y: number) => void;
 }) {
   const face = itemPriceFace(item, prices);
+  const priced = Boolean(quoteForItem(item, prices));
+  const skipUnpriced = isInventoryCurrency(item) || isCurrencyTabName(item.tabName);
   return (
     <button
       type="button"
-      className={`cell rarity-${item.rarity.toLowerCase()} ${prices[item.priceKey] ? "" : "unpriced"} ${selected ? "selected" : ""} ${compact ? "compact" : ""} ${face ? "has-face" : ""}`}
+      className={`cell rarity-${item.rarity.toLowerCase()} ${priced || skipUnpriced ? "" : "unpriced"} ${selected ? "selected" : ""} ${compact ? "compact" : ""} ${face ? "has-face" : ""}`}
       style={style}
-      title={prices[item.priceKey] ? undefined : "Not price checked"}
+      title={priced || skipUnpriced ? undefined : "Not price checked"}
       onClick={onClick}
       onMouseEnter={(event) => onHover(event.clientX, event.clientY)}
       onMouseMove={(event) => onHover(event.clientX, event.clientY)}

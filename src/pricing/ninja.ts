@@ -30,6 +30,7 @@ export function ninjaCategory(item: Pick<ItemSnapshot, "name" | "baseType" | "it
   if (blob.includes("expedition") || blob.includes("artifact")) return "Expedition";
   if (blob.includes("verisium")) return "Verisium";
   if (blob.includes("abyss")) return "Abyss";
+  if (/forgemark|bloodmark|bloodvial|sanguar|bloodstone|sovereign iron|sanguine iron|crimson iron|vermilion gold|auric gold|eternal gold|scarlet hide|incurable hide|undying hide/.test(blob)) return "Forgemarks";
   const kind = `${item.rarity} ${item.itemClass}`.toLowerCase();
   if (kind.includes("currency")) return "Currency";
   return null;

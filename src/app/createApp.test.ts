@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createReliquaryApp, emptyVault, type LeagueVault } from "./createApp.js";
+import { createReliquaryApp, emptyVault, mergeSnapshots, type LeagueVault } from "./createApp.js";
 import { fixturePricer } from "../pricing/pricer.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
-import { DEFAULT_SETTINGS, type Settings } from "../core/types.js";
+import { DEFAULT_SETTINGS, type ItemSnapshot, type Settings, type StashSnapshot, type StashTab } from "../core/types.js";
 
 function memoryPersist() {
   const files = new Map<string, LeagueVault>();
@@ -78,7 +78,7 @@ test("selected tablets can be priced without touching the game", async () => {
   const other = app.getState().snapshot?.items.find((item) => item.instanceId === "currency-ex");
   assert.ok(other);
   await app.enqueueItems([tablet.instanceId, other.instanceId], "auto");
-  assert.ok(app.getState().prices[other.priceKey]);
+  assert.equal(app.getState().prices[other.priceKey], undefined);
 });
 
 test("trade pricing opens sign-in and does not queue failures when it is cancelled", async () => {
@@ -106,7 +106,7 @@ test("trade pricing opens sign-in and does not queue failures when it is cancell
   app.select([orb.instanceId]);
   await app.enqueueSelected("ninja");
   assert.equal(asked, 1);
-  assert.ok(app.getState().prices[orb.priceKey]);
+  assert.equal(app.getState().prices[orb.priceKey], undefined);
   await app.enqueueItems([tablet.instanceId], "trade_full");
   assert.equal(app.getState().prices[tablet.priceKey], undefined);
 });
@@ -160,4 +160,89 @@ test("trade pricing runs after sign-in succeeds", async () => {
   assert.equal(app.getState().authed, true);
   assert.ok(app.getState().prices[tablet.priceKey]);
   assert.equal(app.getState().queue.some((job) => job.status === "error"), false);
+});
+
+function tab(partial: Partial<StashTab> & Pick<StashTab, "id" | "name">): StashTab {
+  return { path: [], cols: 12, rows: 12, color: "#ffffff", kind: "premium", scanned: true, ...partial };
+}
+
+function item(tabId: string, tabName: string, tabPath: string[]): ItemSnapshot {
+  return {
+    instanceId: `${tabId}-item`,
+    tabId,
+    tabName,
+    tabPath,
+    x: 0,
+    y: 0,
+    w: 1,
+    h: 1,
+    name: "Breach Splinter",
+    baseType: "Breach Splinter",
+    rarity: "Currency",
+    itemClass: "StackableCurrency",
+    ilvl: 0,
+    stackSize: 167,
+    identified: true,
+    corrupted: false,
+    implicits: [],
+    lines: [],
+    icon: "currency",
+    priceKey: "splinter",
+  };
+}
+
+test("economy snapshots price currency tab items without a trade search", async () => {
+  const app = createReliquaryApp({
+    reader: new FixtureSource(() => "Standard"),
+    pricer: fixturePricer(),
+    persist: memoryPersist(),
+    settings: settings({ scanMode: "manual" }),
+    marketSnapshots: async () => [{
+      league: "Standard",
+      category: "Currency",
+      fetchedAt: "2026-12-20T00:00:00.000Z",
+      kind: "exchange",
+      currencies: {},
+      items: [{
+        id: "exalted",
+        name: "Exalted Orb",
+        icon: null,
+        divine: 0.1,
+        chaos: 1,
+        volume: 4,
+        change: null,
+        trend: [],
+        pair: null,
+        pairRate: null,
+      }],
+    }],
+  });
+  await app.fixtureSetOpen(true);
+  await app.scanNow();
+  const orb = app.getState().snapshot?.items.find((item) => item.instanceId === "currency-ex");
+  assert.ok(orb);
+  assert.equal(app.getState().prices[orb.priceKey]?.source, "ninja");
+  await app.enqueueItems([orb.instanceId], "ninja");
+  assert.equal(app.getState().queue.some((job) => job.instanceId === orb.instanceId && job.status === "waiting"), false);
+});
+
+test("a stash list refresh keeps fragment pages that were already read", () => {
+  const indexTabs = Array.from({ length: 8 }, (_, index) => tab({ id: `tab-${index}`, name: index === 5 ? "Frags/Tablets" : `Tab ${index}`, kind: index === 5 ? "special" : "premium" }));
+  const page = tab({ id: "tab-14", name: "Fragments", path: ["Frags/Tablets", "Fragments"], cols: 18, rows: 6, kind: "page" });
+  const previous: StashSnapshot = {
+    id: "scan-1",
+    league: "Standard",
+    capturedAt: "2026-12-21T16:24:18.291Z",
+    tabs: [...indexTabs, page],
+    items: [item("tab-14", "Fragments", ["Frags/Tablets", "Fragments"])],
+  };
+  const incoming: StashSnapshot = {
+    ...previous,
+    id: "index-2",
+    tabs: indexTabs.map((entry) => ({ ...entry, scanned: false })),
+    items: [],
+  };
+  const merged = mergeSnapshots(previous, incoming);
+  assert.equal(merged.tabs.some((entry) => entry.id === "tab-14" && entry.name === "Fragments"), true);
+  assert.equal(merged.items.some((entry) => entry.stackSize === 167 && entry.tabId === "tab-14"), true);
 });

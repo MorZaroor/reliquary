@@ -1,10 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
+import { useVisibleRows } from "./virtualRows";
 import {
+  ECONOMY_ALL,
   ECONOMY_CATEGORIES,
   economyIcon,
+  economyLabel,
   economyValue,
   formatEconomyAmount,
+  type EconomyCategory,
   type EconomyCategoryId,
   type EconomyCoin,
   type EconomyListing,
@@ -63,9 +67,14 @@ function Spark({ points, up }: { points: number[]; up: boolean }) {
 
 export function EconomyPage({ league }: { league: string }) {
   const [category, setCategory] = useState<EconomyCategoryId>("Currency");
+  const [categories, setCategories] = useState<EconomyCategory[]>(ECONOMY_CATEGORIES);
   const [snapshot, setSnapshot] = useState<EconomySnapshot | null>(null);
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [sort, setSort] = useState<{ key: SortKey; direction: 1 | -1 }>({ key: "divine", direction: -1 });
+  const [rowHeight, setRowHeight] = useState(45);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const rowRef = useRef<HTMLTableRowElement>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<"one" | "all" | null>(null);
   const [bulkLabel, setBulkLabel] = useState<string | null>(null);
@@ -77,7 +86,7 @@ export function EconomyPage({ league }: { league: string }) {
   const [hover, setHover] = useState<{ item: EconomyListing; x: number; y: number } | null>(null);
   const [infos, setInfos] = useState<Record<string, EconomyItemInfo>>({});
   const [infoState, setInfoState] = useState<"loading" | "ready" | "missing">("loading");
-  const label = ECONOMY_CATEGORIES.find((entry) => entry.id === category)?.label ?? category;
+  const label = economyLabel(category, categories);
   const current = snapshot && snapshot.category === category && snapshot.league === league ? snapshot : null;
   const currencies = current?.currencies ?? {};
   const divineCoin = currencies.divine ?? { name: "Divine Orb", icon: null };
@@ -106,6 +115,16 @@ export function EconomyPage({ league }: { league: string }) {
 
   useEffect(() => {
     let gone = false;
+    void api.readEconomyCategories(league).then((saved) => {
+      if (!gone && saved.length) setCategories(saved);
+    }).catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [league]);
+
+  useEffect(() => {
+    let gone = false;
     setLoading(true);
     setError(null);
     setHover(null);
@@ -129,11 +148,25 @@ export function EconomyPage({ league }: { league: string }) {
     };
   }, [league, category]);
 
+  const searchable = useMemo(
+    () => (current?.items ?? []).map((item) => ({ item, name: item.name.toLowerCase() })),
+    [current],
+  );
   const rows = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    const items = (current?.items ?? []).filter((item) => !needle || item.name.toLowerCase().includes(needle));
-    return [...items].sort((left, right) => compare(left, right, sort.key, sort.direction));
-  }, [current, query, sort]);
+    const needle = deferredQuery.trim().toLowerCase();
+    const items = searchable.filter((entry) => !needle || entry.name.includes(needle)).map((entry) => entry.item);
+    return items.sort((left, right) => compare(left, right, sort.key, sort.direction));
+  }, [searchable, deferredQuery, sort]);
+  const visible = useVisibleRows(scrollRef, rows.length, rowHeight);
+
+  useLayoutEffect(() => {
+    const height = rowRef.current?.getBoundingClientRect().height ?? 0;
+    if (height > 0 && Math.abs(height - rowHeight) > 0.5) setRowHeight(height);
+  }, [rows, category, rowHeight]);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [deferredQuery, category, sort]);
 
   function toggleSort(key: SortKey) {
     setSort((currentSort) => currentSort.key === key
@@ -145,7 +178,13 @@ export function EconomyPage({ league }: { league: string }) {
     setBusy("one");
     setError(null);
     try {
-      setSnapshot(await api.refreshEconomy(league, category));
+      if (category === ECONOMY_ALL) {
+        await api.refreshAllEconomy(league);
+        setSnapshot(await api.readEconomy(league, ECONOMY_ALL));
+        setCategories(await api.readEconomyCategories(league));
+      } else {
+        setSnapshot(await api.refreshEconomy(league, category));
+      }
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : "The prices could not be loaded.");
     } finally {
@@ -159,6 +198,7 @@ export function EconomyPage({ league }: { league: string }) {
     setBulkLabel(`1/${ECONOMY_CATEGORIES.length}`);
     try {
       await api.refreshAllEconomy(league);
+      setCategories(await api.readEconomyCategories(leagueRef.current));
       const saved = await api.readEconomy(leagueRef.current, categoryRef.current);
       setSnapshot(saved);
     } catch (reason: unknown) {
@@ -181,7 +221,15 @@ export function EconomyPage({ league }: { league: string }) {
       <aside className="economy-side">
         <p className="mark">poe.ninja</p>
         <nav aria-label="Economy categories">
-          {ECONOMY_CATEGORIES.map((entry) => (
+          <button
+            type="button"
+            aria-current={category === ECONOMY_ALL ? "page" : undefined}
+            className={category === ECONOMY_ALL ? "on" : ""}
+            onClick={() => setCategory(ECONOMY_ALL)}
+          >
+            All categories
+          </button>
+          {categories.map((entry) => (
             <button
               key={entry.id}
               type="button"
@@ -210,12 +258,17 @@ export function EconomyPage({ league }: { league: string }) {
           </div>
         </div>
         <div className="economy-bar">
-          <input
-            value={query}
-            placeholder="Filter by name"
-            aria-label={`Search ${label}`}
-            onChange={(event) => setQuery(event.target.value)}
-          />
+          <label className="economy-search">
+            <input
+              value={query}
+              placeholder="Filter by name"
+              aria-label={`Search ${label}`}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            {query && (
+              <button type="button" className="economy-clear" aria-label="Clear search" onClick={() => setQuery("")}>×</button>
+            )}
+          </label>
         </div>
         {error && <p className="economy-error">{error}</p>}
         {!current && !loading && !error && (
@@ -228,10 +281,11 @@ export function EconomyPage({ league }: { league: string }) {
           <p className="muted">Nothing matches that search.</p>
         )}
         {rows.length > 0 && (
-          <div className="economy-scroll">
+          <div className="economy-scroll" ref={scrollRef}>
             <table className="economy-table">
               <thead>
                 <tr>
+                  {category === ECONOMY_ALL && <th>Category</th>}
                   <th><button type="button" onClick={() => toggleSort("name")}>Name{mark("name")}</button></th>
                   <th><button type="button" onClick={() => toggleSort("divine")}>Value{mark("divine")}</button></th>
                   <th className="num"><button type="button" onClick={() => toggleSort("divine")}>Divine{mark("divine")}</button></th>
@@ -241,11 +295,17 @@ export function EconomyPage({ league }: { league: string }) {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((item) => {
+                {visible.start > 0 && (
+                  <tr className="economy-spacer" aria-hidden="true">
+                    <td colSpan={category === ECONOMY_ALL ? 7 : 6} style={{ height: visible.start * rowHeight }} />
+                  </tr>
+                )}
+                {rows.slice(visible.start, visible.end).map((item, index) => {
                   const value = economyValue(item, currencies);
                   const icon = economyIcon(item.icon);
                   return (
-                    <tr key={item.id}>
+                    <tr key={`${item.category ?? category}-${item.id}`} ref={index === 0 ? rowRef : undefined}>
+                      {category === ECONOMY_ALL && <td>{economyLabel(item.category ?? "", categories)}</td>}
                       <td
                         className="economy-name"
                         onMouseEnter={(event) => setHover({ item, x: event.clientX, y: event.clientY })}
@@ -273,6 +333,11 @@ export function EconomyPage({ league }: { league: string }) {
                     </tr>
                   );
                 })}
+                {visible.end < rows.length && (
+                  <tr className="economy-spacer" aria-hidden="true">
+                    <td colSpan={category === ECONOMY_ALL ? 7 : 6} style={{ height: (rows.length - visible.end) * rowHeight }} />
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -145,11 +146,11 @@ static unsigned long module_base(pid_t pid) {
 
 #define HEAP_LO 0x10000000000UL
 #define HEAP_HI 0x800000000000UL
-#define IMAGE_SIZE 0x53d9000UL
+#define IMAGE_SIZE 0x5400000UL
 #define PREFERRED_BASE 0x140000000UL
 #define ITEM_VIEW_RVA 0x3457a60UL
-#define CONTAINER_VT_RVA 0x3b35270UL
-#define INV_UI_VT_RVA 0x3445638UL
+#define CONTAINER_VT_RVA 0x3b3c0b8UL
+#define INV_UI_VT_RVA 0x3b58330UL
 #define STASH_PANEL_VT_RVA 0x35fc268UL
 #define NESTED_PANEL_VT_RVA 0x35f50b8UL
 #define PANEL_PAGE_OFF 0x2E0UL
@@ -2399,8 +2400,41 @@ static int has_text(const char *text, const char *needle) {
     return text && text[0] && needle && strstr(text, needle) != NULL;
 }
 
+static int ends_with_ci(const char *text, const char *suffix) {
+    size_t n;
+    size_t m;
+    if (!text || !suffix) return 0;
+    n = strlen(text);
+    m = strlen(suffix);
+    if (m == 0 || m > n) return 0;
+    return strcasecmp(text + n - m, suffix) == 0;
+}
+
 static int fragment_title(const char *name) {
-    return has_text(name, "Fragment") || has_text(name, "Splinter") || has_text(name, "Trialmaster") || has_text(name, "Breachstone") || has_text(name, "Fate");
+    static const char *names[] = {
+        "Breachstone", "Simulacrum", "Simulacrum Splinter", "Breach Splinter", "Petition Splinter", "Runic Splinter",
+        "Breachlord Sac", "Raven's Reflection", "Head of the King", "Call of the Shadows", "Kulemak's Invitation",
+        "The Triskelion Reforged", "Shattered Triskelion", "Origin Spark", "Origin Cradle", "Origin Core",
+        "An Audience with the King", "Ancient Crisis Fragment", "Faded Crisis Fragment", "Weathered Crisis Fragment",
+        "Cowardly Fate", "Deadly Fate", "Victorious Fate",
+    };
+    if (!name || !name[0]) return 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcasecmp(name, names[i]) == 0) return 1;
+    }
+    return ends_with_ci(name, " Splinter") || ends_with_ci(name, " Fragment") || ends_with_ci(name, " Fate") || ends_with_ci(name, " Breachstone");
+}
+
+static int tablet_item(const LiveItem *item) {
+    if (!item) return 0;
+    if (strcmp(item->item_class, "Tablet") == 0) return 1;
+    return has_text(item->base, "Tablet") || has_text(item->name, "Tablet");
+}
+
+static int fragment_item(const LiveItem *item) {
+    if (!item || tablet_item(item)) return 0;
+    if (fragment_title(item->base) || fragment_title(item->name)) return 1;
+    return has_text(item->item_class, "MapFragment") || strcmp(item->item_class, "Fragment") == 0;
 }
 
 static int classify_page(LiveItem *items, int count, char *section, size_t section_len, char *name, size_t name_len) {
@@ -2414,19 +2448,21 @@ static int classify_page(LiveItem *items, int count, char *section, size_t secti
         const char *title = items[i].name;
         const char *base = items[i].base[0] ? items[i].base : title;
         char kind[32] = {0};
-        if (has_text(base, "Tablet") || has_text(title, "Tablet")) {
-            const char *kind_title = has_text(base, "Tablet") ? base : title;
+        if (tablet_item(&items[i])) {
+            const char *kind_title = has_text(base, "Tablet") ? base : has_text(title, "Tablet") ? title : "Unique";
             tablet++;
             snprintf(kind, sizeof(kind), "%s", kind_title);
             char *suffix = strstr(kind, " Tablet");
             if (suffix) *suffix = '\0';
+            if (strcmp(kind, "Overseer") == 0) snprintf(kind, sizeof(kind), "Boss");
+            if (strcmp(kind, "Temple") == 0) snprintf(kind, sizeof(kind), "Incursion");
         } else if (has_text(base, "Barya") || has_text(title, "Barya")) {
             trial++;
             snprintf(kind, sizeof(kind), "Sekhemas");
         } else if (has_text(base, "Ultimatum") || has_text(title, "Ultimatum")) {
             trial++;
             snprintf(kind, sizeof(kind), "Chaos");
-        } else if (fragment_title(base) || fragment_title(title)) {
+        } else if (fragment_item(&items[i])) {
             frag++;
         } else {
             other++;
@@ -2463,36 +2499,121 @@ static int page_rank(const char *section, const char *name) {
     return 40;
 }
 
-static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int *ntabs, unsigned long *containers, unsigned long *views, int seen_count, LiveItem *items, int *nitems) {
+static int live_object(pid_t pid, unsigned long image, unsigned long addr);
+
+static int fragment_owns_container(pid_t pid, unsigned long image, unsigned long root, unsigned long container) {
+    if (!heap_ptr(root) || !heap_ptr(container)) return 0;
+    unsigned long queue[256];
+    unsigned char depth[256];
+    unsigned long visited[512];
+    int qn = 0;
+    int vn = 0;
+    queue[qn] = root;
+    depth[qn] = 0;
+    qn++;
+    visited[vn++] = root;
+    unsigned long content = read_u64(pid, root + 0x28);
+    if (live_object(pid, image, content) && vn < 512) {
+        visited[vn++] = content;
+        queue[qn] = content;
+        depth[qn] = 0;
+        qn++;
+        unsigned long inner = read_u64(pid, content + 0x28);
+        if (live_object(pid, image, inner) && vn < 512) {
+            visited[vn++] = inner;
+            queue[qn] = inner;
+            depth[qn] = 0;
+            qn++;
+        }
+    }
+    for (int qi = 0; qi < qn; qi++) {
+        if (queue[qi] == container) return 1;
+        if (depth[qi] >= 5) continue;
+        unsigned char node[0x200];
+        if (!read_mem(pid, queue[qi], node, sizeof(node))) continue;
+        for (unsigned off = 0; off + 8 <= sizeof(node); off += 8) {
+            unsigned long child = 0;
+            memcpy(&child, node + off, 8);
+            if (child == container) return 1;
+            if (!heap_ptr(child) || in_image(image, child)) continue;
+            if (!live_object(pid, image, child) && read_u64(pid, child) != image + CONTAINER_VT_RVA) continue;
+            int seen = 0;
+            for (int i = 0; i < vn; i++) if (visited[i] == child) seen = 1;
+            if (seen || qn >= 256 || vn >= 512) continue;
+            visited[vn++] = child;
+            queue[qn] = child;
+            depth[qn] = (unsigned char)(depth[qi] + 1);
+            qn++;
+        }
+    }
+    return 0;
+}
+
+static int items_are_fragments(LiveItem *items, int count) {
+    if (count <= 0) return 0;
+    for (int i = 0; i < count; i++) if (!fragment_item(&items[i])) return 0;
+    return 1;
+}
+
+static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int *ntabs, unsigned long *containers, unsigned long *views, int seen_count, unsigned long *frag_extra, int frag_extra_n, LiveItem *items, int *nitems) {
     int boss = -1;
     for (int i = 0; i < *ntabs; i++) {
         if (!tabs[i].folder[0] && is_boss_folder(tabs[i].name)) boss = i;
     }
     if (boss < 0) return;
     typedef struct {
-        int slot, rank, width, height;
+        unsigned long container;
+        int rank, width, height;
         char section[24];
         char name[32];
     } PageCand;
-    PageCand cands[24];
+    PageCand cands[80];
     int ncands = 0;
-    for (int s = 0; s < seen_count && ncands < 24; s++) {
+    unsigned long frag_slots[64];
+    int frag_slot_n = 0;
+    unsigned long pool[384];
+    int pool_n = 0;
+    int tablet_pages = 0;
+    for (int s = 0; s < seen_count && pool_n < 384; s++) pool[pool_n++] = containers[s];
+    for (int s = 0; s < frag_extra_n && pool_n < 384; s++) {
+        int dup = 0;
+        for (int i = 0; i < pool_n; i++) if (pool[i] == frag_extra[s]) dup = 1;
+        if (!dup) pool[pool_n++] = frag_extra[s];
+    }
+    for (int s = 0; s < pool_n; s++) {
         int width = 0;
         int height = 0;
-        if (!wide_grid(pid, containers[s], &width, &height)) continue;
-        if (!((width == 12 && height == 8) || (width == 18 && height == 6))) continue;
-        int owner = tab_from_view(pid, views[s], tabs, *ntabs);
+        if (wide_grid(pid, pool[s], &width, &height) && width == 12 && height == 8) tablet_pages++;
+    }
+    for (int s = 0; s < pool_n && ncands < 80; s++) {
+        int width = 0;
+        int height = 0;
+        if (!wide_grid(pid, pool[s], &width, &height)) continue;
+        int tablet_grid = width == 12 && height == 8;
+        int fragment_grid = width >= 1 && width <= 32 && height >= 1 && height <= 32;
+        if (!tablet_grid && !fragment_grid) continue;
+        if (width == 12 && height == 5) continue;
+        if (width == 12 && height >= 11) continue;
+        int owner = -1;
+        if (s < seen_count) owner = tab_from_view(pid, views[s], tabs, *ntabs);
         if (owner >= 0 && owner != boss) continue;
         int mark = *nitems;
-        walk_inventory(pid, image, containers[s], 0, items, nitems, MAX_ITEMS);
+        walk_inventory(pid, image, pool[s], 0, items, nitems, MAX_ITEMS);
         int added = *nitems - mark;
         char section[24];
         char name[32];
+        int fragments = items_are_fragments(items + mark, added);
         int ok = added > 0 && classify_page(items + mark, added, section, sizeof(section), name, sizeof(name));
         *nitems = mark;
+        if (fragments) {
+            if (width < 12 || height < 4) continue;
+            if (frag_slot_n < 64) frag_slots[frag_slot_n++] = pool[s];
+            continue;
+        }
         if (!ok) continue;
+        if (!tablet_grid) continue;
         PageCand *cand = &cands[ncands++];
-        cand->slot = s;
+        cand->container = pool[s];
         cand->rank = page_rank(section, name);
         cand->width = width;
         cand->height = height;
@@ -2509,6 +2630,29 @@ static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int
         cands[j] = key;
     }
     int made = 0;
+    if (frag_slot_n && *ntabs < MAX_TABS) {
+        int page = *ntabs;
+        LiveTab *tab = &tabs[page];
+        memset(tab, 0, sizeof(*tab));
+        snprintf(tab->name, sizeof(tab->name), "Fragments");
+        snprintf(tab->folder, sizeof(tab->folder), "%s", tabs[boss].name);
+        snprintf(tab->group, sizeof(tab->group), "Fragments");
+        snprintf(tab->kind, sizeof(tab->kind), "page");
+        snprintf(tab->color, sizeof(tab->color), "%s", tabs[boss].color);
+        tab->cols = 18;
+        tab->rows = 6;
+        tab->container = frag_slots[0];
+        int before = *nitems;
+        for (int s = 0; s < frag_slot_n; s++) walk_inventory(pid, image, frag_slots[s], page, items, nitems, MAX_ITEMS);
+        tab->item_count = *nitems - before;
+        if (tab->item_count > 0) {
+            tab->scanned = 1;
+            (*ntabs)++;
+            made++;
+        } else {
+            *nitems = before;
+        }
+    }
     for (int c = 0; c < ncands && *ntabs < MAX_TABS; c++) {
         char name[32];
         snprintf(name, sizeof(name), "%s", cands[c].name);
@@ -2528,7 +2672,7 @@ static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int
         snprintf(tab->color, sizeof(tab->color), "%s", tabs[boss].color);
         tab->cols = cands[c].width;
         tab->rows = cands[c].height;
-        tab->container = containers[cands[c].slot];
+        tab->container = cands[c].container;
         int before = *nitems;
         walk_inventory(pid, image, tab->container, page, items, nitems, MAX_ITEMS);
         tab->item_count = *nitems - before;
@@ -2536,6 +2680,35 @@ static void attach_boss_pages(pid_t pid, unsigned long image, LiveTab *tabs, int
         tab->scanned = 1;
         (*ntabs)++;
         made++;
+    }
+    if (!made && tablet_pages > 0 && tablet_pages <= 12) {
+        for (int s = 0; s < frag_extra_n && *ntabs < MAX_TABS; s++) {
+            int width = 0;
+            int height = 0;
+            if (!wide_grid(pid, frag_extra[s], &width, &height)) continue;
+            if (width != 12 || height != 8) continue;
+            int page = *ntabs;
+            LiveTab *tab = &tabs[page];
+            memset(tab, 0, sizeof(*tab));
+            snprintf(tab->name, sizeof(tab->name), "%d", made + 1);
+            snprintf(tab->folder, sizeof(tab->folder), "%s", tabs[boss].name);
+            snprintf(tab->group, sizeof(tab->group), "Tablets");
+            snprintf(tab->kind, sizeof(tab->kind), "page");
+            snprintf(tab->color, sizeof(tab->color), "%s", tabs[boss].color);
+            tab->cols = 12;
+            tab->rows = 8;
+            tab->container = frag_extra[s];
+            tab->scanned = 1;
+            (*ntabs)++;
+            made++;
+        }
+    }
+    if (!made && tablet_pages > 0) {
+        tabs[boss].scanned = 1;
+        tabs[boss].cols = 0;
+        tabs[boss].rows = 0;
+        tabs[boss].item_count = 0;
+        made = 1;
     }
     if (made) {
         tabs[boss].scanned = 1;
@@ -2627,6 +2800,7 @@ static void assign_by_inventory_key(pid_t pid, unsigned long image, LiveTab *tab
     int tabs_n = index_count < 96 ? index_count : 96;
     for (int t = 0; t < tabs_n; t++) {
         if (!heap_ptr(tabs[t].record) || tabs[t].folder[0]) continue;
+        if (is_boss_folder(tabs[t].name)) continue;
         collect_small_ids(pid, tabs[t].record, 0xC0, tab_keys[t], &tab_kn[t], 24);
         unsigned long ui = read_u64(pid, tabs[t].record + SIDEBAR_INV_OFF);
         unsigned long button = read_u64(pid, tabs[t].record + 0xA8);
@@ -2665,6 +2839,7 @@ static void assign_by_inventory_key(pid_t pid, unsigned long image, LiveTab *tab
         }
         if (unique != 1 || owner < 0 || chosen[owner] >= 0) continue;
         if (strcmp(tabs[owner].kind, "folder") == 0) continue;
+        if (!tabs[owner].folder[0] && is_boss_folder(tabs[owner].name)) continue;
         int taken = 0;
         for (int t = 0; t < index_count; t++) if (chosen[t] == s) taken = 1;
         if (taken) continue;
@@ -2674,6 +2849,8 @@ static void assign_by_inventory_key(pid_t pid, unsigned long image, LiveTab *tab
         chosen[owner] = s;
     }
 }
+
+static int live_object(pid_t pid, unsigned long image, unsigned long addr);
 
 static void assign_loaded_pages(pid_t pid, unsigned long image, LiveTab *tabs, int index_count, unsigned long *seen_containers, int seen_count, int *chosen) {
     if (index_count <= 0 || seen_count <= 0) return;
@@ -2686,9 +2863,10 @@ static void assign_loaded_pages(pid_t pid, unsigned long image, LiveTab *tabs, i
     for (int s = 0; s < seen_count; s++) best_tab[s] = -1;
     for (int t = 0; t < index_count; t++) {
         if (!heap_ptr(tabs[t].record) || tabs[t].folder[0]) continue;
+        if (is_boss_folder(tabs[t].name)) continue;
         unsigned long root = tabs[t].inv;
         if (!heap_ptr(root) || in_image(image, root)) continue;
-        if (read_u64(pid, root) != image + INV_UI_VT_RVA) continue;
+        if (!live_object(pid, image, root) && read_u64(pid, root) != image + INV_UI_VT_RVA) continue;
         unsigned long queue[512];
         unsigned char qdepth[512];
         unsigned long visited[1024];
@@ -2758,6 +2936,19 @@ static unsigned long stash_panel_anchor(pid_t pid, unsigned long image, unsigned
     return inner + PANEL_PAGE_OFF;
 }
 
+/** Default stash tabs keep the real page content behind a wrapper at content+0x30. */
+static unsigned long tab_page_content(pid_t pid, unsigned long image, unsigned long inv) {
+    unsigned long content = heap_ptr(inv) ? read_u64(pid, inv + 0x28) : 0;
+    if (!live_object(pid, image, content)) return 0;
+    unsigned long extra = read_u64(pid, content + 0x30);
+    if (!live_object(pid, image, extra)) return content;
+    unsigned long wrapped = read_u64(pid, extra + 0x40);
+    if (!live_object(pid, image, wrapped)) return content;
+    unsigned long inner = read_u64(pid, wrapped + 0x28);
+    if (read_u64(pid, wrapped + 0x60) != inner || !live_object(pid, image, inner)) return content;
+    return wrapped;
+}
+
 static void assign_by_tab_panel(pid_t pid, unsigned long image, LiveTab *tabs, int index_count, unsigned long *seen_containers, int seen_count, int *chosen) {
     if (index_count <= 0 || seen_count <= 0) return;
     int limit = seen_count < 120 ? seen_count : 120;
@@ -2770,6 +2961,18 @@ static void assign_by_tab_panel(pid_t pid, unsigned long image, LiveTab *tabs, i
         if (!heap_ptr(tabs[t].inv) || tabs[t].folder[0] || strcmp(tabs[t].kind, "folder") == 0) continue;
         unsigned long content = read_u64(pid, tabs[t].inv + 0x28);
         unsigned long found = stash_panel_anchor(pid, image, content);
+        int matched = 0;
+        if (found) {
+            for (int s = 0; s < limit; s++) if (read_u64(pid, seen_containers[s] + PARENT_OFF) == found) matched = 1;
+        }
+        if (!matched) {
+            unsigned long wrapped = tab_page_content(pid, image, tabs[t].inv);
+            unsigned long wrapped_anchor = stash_panel_anchor(pid, image, wrapped);
+            if (wrapped_anchor) {
+                content = wrapped;
+                found = wrapped_anchor;
+            }
+        }
         if (!found) continue;
         anchor[t] = found;
         content_vt[t] = read_u64(pid, content);
@@ -2820,9 +3023,84 @@ static void assign_by_tab_panel(pid_t pid, unsigned long image, LiveTab *tabs, i
             owner = t;
         }
         if (hits != 1 || owner < 0 || strcmp(tabs[owner].kind, "folder") == 0) continue;
+        if (!tabs[owner].folder[0] && is_boss_folder(tabs[owner].name)) continue;
         for (int t = 0; t < tabs_n; t++) {
             if (t != owner && chosen[t] == s) chosen[t] = -1;
         }
+        chosen[owner] = s;
+    }
+}
+
+static int ui_reaches(pid_t pid, unsigned long image, unsigned long start, unsigned long target) {
+    if (!heap_ptr(start) || !heap_ptr(target)) return 0;
+    if (start == target) return 1;
+    unsigned long queue[256];
+    unsigned long seen[256];
+    unsigned char depth[256];
+    int qh = 0, qt = 0, nseen = 0;
+    queue[qt] = start;
+    depth[qt++] = 0;
+    while (qh < qt && nseen < 256) {
+        unsigned long cur = queue[qh];
+        int d = depth[qh++];
+        int already = 0;
+        for (int s = 0; s < nseen; s++) if (seen[s] == cur) already = 1;
+        if (already) continue;
+        seen[nseen++] = cur;
+        if (cur == target) return 1;
+        if (d >= 5) continue;
+        unsigned char raw[0x200];
+        if (!read_mem(pid, cur, raw, sizeof(raw))) continue;
+        for (unsigned off = 0; off + 8 <= sizeof(raw); off += 8) {
+            unsigned long next = 0;
+            memcpy(&next, raw + off, 8);
+            if (!heap_ptr(next) || in_image(image, next) || qt >= 256) continue;
+            if (!in_image(image, read_u64(pid, next)) && next != target) continue;
+            queue[qt] = next;
+            depth[qt++] = (unsigned char)(d + 1);
+        }
+    }
+    return 0;
+}
+
+/** Normal stash tabs keep their page on a separate content object from the sidebar button. */
+static void assign_unlinked_pages(pid_t pid, unsigned long image, LiveTab *tabs, int index_count, unsigned long *seen_containers, int seen_count, int *chosen) {
+    if (index_count <= 0 || seen_count <= 0) return;
+    int limit = seen_count < 120 ? seen_count : 120;
+    int tabs_n = index_count < 96 ? index_count : 96;
+    for (int s = 0; s < limit; s++) {
+        uint32_t gw = read_u32(pid, seen_containers[s] + GRID_W_OFF);
+        uint32_t gh = read_u32(pid, seen_containers[s] + GRID_H_OFF);
+        if (!(gw == 12 && gh >= 11 && gh <= 12)) continue;
+        int taken = 0;
+        for (int t = 0; t < index_count; t++) if (chosen[t] == s) taken = 1;
+        if (taken) continue;
+        unsigned long parent = read_u64(pid, seen_containers[s] + PARENT_OFF);
+        if (!heap_ptr(parent) || parent < PANEL_PAGE_OFF) continue;
+        unsigned long panel = parent - PANEL_PAGE_OFF;
+        unsigned long content = read_u64(pid, panel + PARENT_OFF);
+        if (!live_object(pid, image, content)) continue;
+        if (read_u64(pid, content + 0x28) != panel && read_u64(pid, content + 0x60) != panel) continue;
+        int owner = -1;
+        int hits = 0;
+        for (int t = 0; t < tabs_n; t++) {
+            if (chosen[t] >= 0 || tabs[t].folder[0] || strcmp(tabs[t].kind, "folder") == 0) continue;
+            if (!tabs[t].folder[0] && is_boss_folder(tabs[t].name)) continue;
+            unsigned long roots[4] = {
+                tabs[t].inv,
+                tabs[t].record,
+                tabs[t].record ? read_u64(pid, tabs[t].record + 0xA8) : 0,
+                tab_page_content(pid, image, tabs[t].inv)
+            };
+            int linked = 0;
+            for (int r = 0; r < 4 && !linked; r++) {
+                if (ui_reaches(pid, image, roots[r], content) || ui_reaches(pid, image, roots[r], panel)) linked = 1;
+            }
+            if (!linked) continue;
+            hits++;
+            owner = t;
+        }
+        if (hits != 1 || owner < 0) continue;
         chosen[owner] = s;
     }
 }
@@ -3001,6 +3279,8 @@ static int decode_stash(pid_t pid, unsigned long image) {
     }
     int index_count = collect_stash_index(pid, image, tabs, MAX_TABS);
     unsigned long seen_containers[128];
+    unsigned long frag_extra[256];
+    int frag_extra_n = 0;
     unsigned long seen_view_at[128];
     unsigned long extra_view_at[128][4];
     int extra_view_n[128];
@@ -3112,7 +3392,15 @@ static int decode_stash(pid_t pid, unsigned long image) {
                 uint32_t grid_n = read_u32(pid, container + 0x190);
                 int standard_page = grid_w == 12 && grid_h >= 5 && grid_h <= 16;
                 int listed_page = grid_w > 12 && grid_w <= 512 && grid_h >= 1 && grid_h <= 16 && grid_n >= 1 && grid_n <= 400;
-                int stash_page = standard_page || listed_page;
+                int special_page = grid_n >= 1 && grid_n <= 400 && grid_w >= 6 && grid_w <= 32 && grid_h >= 6 && grid_h <= 32;
+                int fragment_slot = grid_n >= 1 && grid_n <= 8 && grid_w >= 1 && grid_w <= 4 && grid_h >= 1 && grid_h <= 4;
+                int empty_tablet = grid_w == 12 && grid_h == 8 && grid_n == 0;
+                int stash_page = standard_page || listed_page || special_page;
+                if ((empty_tablet || fragment_slot) && heap_ptr(read_u64(pid, container + MAP_OFF)) && frag_extra_n < 256) {
+                    int dup = 0;
+                    for (int f = 0; f < frag_extra_n; f++) if (frag_extra[f] == container) dup = 1;
+                    if (!dup) frag_extra[frag_extra_n++] = container;
+                }
                 if (!stash_page || !heap_ptr(read_u64(pid, container + MAP_OFF))) continue;
                 if (grid_w == 12 && grid_h == 8 && grid_n == 0) continue;
                 if (seen_count >= 120) continue;
@@ -8008,6 +8296,7 @@ static int decode_stash(pid_t pid, unsigned long image) {
         assign_by_inventory_key(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
         assign_loaded_pages(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
         assign_by_tab_panel(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
+        assign_unlinked_pages(pid, image, tabs, index_count, seen_containers, seen_count, chosen);
         for (int s = 0; s < seen_count; s++) {
             uint32_t gw = read_u32(pid, seen_containers[s] + GRID_W_OFF);
             uint32_t gh = read_u32(pid, seen_containers[s] + GRID_H_OFF);
@@ -8015,6 +8304,20 @@ static int decode_stash(pid_t pid, unsigned long image) {
             int family = listed_page_family(pid, image, seen_containers[s]);
             const char *want = family == 1 ? "Runes" : family == 2 ? "Currency" : NULL;
             if (!want) continue;
+            {
+                LiveItem *probe = calloc(16, sizeof(LiveItem));
+                int probe_n = 0;
+                char section[24];
+                char page_name[32];
+                if (probe) {
+                    walk_inventory(pid, image, seen_containers[s], 0, probe, &probe_n, 16);
+                    if (probe_n > 0 && classify_page(probe, probe_n, section, sizeof(section), page_name, sizeof(page_name))) {
+                        free(probe);
+                        continue;
+                    }
+                    free(probe);
+                }
+            }
             int tab = tab_named(tabs, index_count, want);
             if (tab < 0) continue;
             for (int i = 0; i < index_count; i++) {
@@ -8055,7 +8358,7 @@ static int decode_stash(pid_t pid, unsigned long image) {
             if (tabs[i].item_count > 0 || empty_page) tabs[i].scanned = 1;
         }
         int tab_total = index_count;
-        attach_boss_pages(pid, image, tabs, &tab_total, seen_containers, seen_view_at, seen_count, items, &nitems);
+        attach_boss_pages(pid, image, tabs, &tab_total, seen_containers, seen_view_at, seen_count, frag_extra, frag_extra_n, items, &nitems);
         int emitted = emit_snapshot(pid, tabs, tab_total, items, nitems);
         free(items);
         free(tabs);

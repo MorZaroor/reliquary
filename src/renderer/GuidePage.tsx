@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
-import { GUIDE_SECTIONS, preferredVariantId, type GearPiece, type GuideDocument, type GuideNode, type GuideVariant, type TextBlock } from "../core/guides";
+import { GUIDE_SECTIONS, preferredVariantId, type GearPiece, type GearSet, type GuideDiff, type GuideDocument, type GuideNode, type GuideVariant, type TextBlock } from "../core/guides";
 import type { SavedGuide } from "../core/types";
+import { AtlasTree } from "./AtlasTree";
 import { PassiveTree } from "./PassiveTree";
 
 const api = bridge();
@@ -107,8 +108,8 @@ function VariantView({
   onHover: (piece: GearPiece | null, x?: number, y?: number) => void;
   onNode: (node: GuideNode | null, x?: number, y?: number) => void;
 }) {
-  const sets = [...new Set(variant.gear.map((piece) => piece.set).filter((set): set is "set1" | "set2" => set != null))];
-  const [set, setSet] = useState<"set1" | "set2">(sets[0] ?? "set1");
+  const sets = [...new Set(variant.gear.map((piece) => piece.set).filter((set): set is GearSet => set != null))];
+  const [set, setSet] = useState<GearSet>(sets[0] ?? "set1");
   const gear = variant.gear.filter((piece) => piece.set == null || piece.set === set);
   const mainTree = variant.trees.find((entry) => entry.label === "Main");
   const ascendancy = variant.trees.find((entry) => entry.label === "Ascendancy");
@@ -132,7 +133,7 @@ function VariantView({
           <div className="variant-bar">
             {sets.map((entry) => (
               <button key={entry} type="button" className={entry === set ? "on" : ""} onClick={() => setSet(entry)}>
-                {entry === "set1" ? "Set 1" : "Set 2"}
+                {entry === "set1" ? "Set 1" : entry === "set2" ? "Set 2" : "Set 3"}
               </button>
             ))}
           </div>
@@ -227,6 +228,16 @@ function VariantView({
         )}
         <Blocks blocks={variant.treeNotes} />
       </section>
+      {variant.atlas && (
+        <section id="guide-atlas">
+          <h2>Atlas Tree</h2>
+          <AtlasTree allocated={variant.atlas.trees.flatMap((tree) => tree.ids)} choices={variant.atlas.choices ?? []} />
+          {variant.atlas.trees.map((tree) => (
+            <p key={tree.label}><strong>{tree.label}.</strong> {tree.ids.length} allocated</p>
+          ))}
+          <Blocks blocks={variant.atlasNotes ?? []} />
+        </section>
+      )}
     </>
   );
 }
@@ -239,6 +250,7 @@ export function GuidePage({ guide, onTitle }: { guide: SavedGuide; onTitle: (tit
   const [nodeHover, setNodeHover] = useState<{ node: GuideNode; x: number; y: number } | null>(null);
   const [buildNote, setBuildNote] = useState("");
   const [savingBuild, setSavingBuild] = useState(false);
+  const [diff, setDiff] = useState<GuideDiff | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const keepSection = useRef<string | null>(null);
   const onTitleRef = useRef(onTitle);
@@ -268,12 +280,16 @@ export function GuidePage({ guide, onTitle }: { guide: SavedGuide; onTitle: (tit
     setMessage("Opening the saved guide…");
     setVariantId(preferredVariantId(guide.url));
     setGearHover(null);
+    setDiff(null);
     void api.readGuide(guide.id).then((saved) => {
       if (gone) return;
       if (saved) {
         setDocument(saved);
         setMessage("");
         onTitleRef.current(saved.title);
+        void api.readGuideDiff(guide.id).then((next) => {
+          if (!gone) setDiff(next);
+        });
         return;
       }
       setMessage("Saving a local copy…");
@@ -334,6 +350,7 @@ export function GuidePage({ guide, onTitle }: { guide: SavedGuide; onTitle: (tit
     try {
       const fresh = await api.fetchGuide(guide.id, guide.url);
       setDocument(fresh);
+      setDiff(fresh.diff ?? await api.readGuideDiff(guide.id));
       onTitle(fresh.title);
       setMessage("");
     } catch (error) {
@@ -358,11 +375,11 @@ export function GuidePage({ guide, onTitle }: { guide: SavedGuide; onTitle: (tit
         <button type="button" onClick={() => void saveBuild()} disabled={!variant || savingBuild}>Save to game</button>
         <p className="muted">Saved on this machine. Refresh replaces that copy. Save to game puts the variant you are looking at in Path of Exile 2.</p>
         {buildNote && <p className="muted">{buildNote}</p>}
-        {GUIDE_SECTIONS.map((name) => (
+        {GUIDE_SECTIONS.filter((name) => name !== "Atlas Tree" || document?.variants.some((entry) => entry.atlas)).map((name) => (
           <button
             key={name}
             type="button"
-            onClick={() => jump(name === "Build Overview" ? "guide-overview" : name === "Strengths and Weaknesses" ? "guide-strengths" : name === "Equipment" ? "guide-equipment" : name === "Skill Gems" ? "guide-gems" : name === "Passive Tree" ? "guide-tree" : "guide-quests")}
+            onClick={() => jump(name === "Build Overview" ? "guide-overview" : name === "Strengths and Weaknesses" ? "guide-strengths" : name === "Equipment" ? "guide-equipment" : name === "Skill Gems" ? "guide-gems" : name === "Passive Tree" ? "guide-tree" : name === "Atlas Tree" ? "guide-atlas" : name === "Diff" ? "guide-diff" : "guide-quests")}
           >
             {name}
           </button>
@@ -414,6 +431,23 @@ export function GuidePage({ guide, onTitle }: { guide: SavedGuide; onTitle: (tit
                   ))}
                 </div>
               ))}
+            </section>
+            <section id="guide-diff">
+              <h2>Diff</h2>
+              {!diff && <p className="muted">Refresh the guide to compare it with the copy saved before.</p>}
+              {diff && diff.lines.length === 0 && <p className="muted">Nothing changed from the previous saved copy.</p>}
+              {diff && diff.lines.length > 0 && (
+                <div className="guide-diff">
+                  <p className="muted">Compared with the copy saved {diff.previousFetchedAt.slice(0, 10)}.</p>
+                  {diff.lines.map((line) => (
+                    <article key={`${line.kind}-${line.path}`} className={`guide-diff-line ${line.kind}`}>
+                      <strong>{line.path}</strong>
+                      {line.before && <pre>{line.before}</pre>}
+                      {line.after && <pre>{line.after}</pre>}
+                    </article>
+                  ))}
+                </div>
+              )}
             </section>
           </article>
         )}

@@ -70,6 +70,7 @@ export class VaultFiles {
       ...structuredClone(DEFAULT_SETTINGS),
       ...parsed,
       hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...parsed.hotkeys },
+      inventoryIgnoredCells: Array.isArray(parsed.inventoryIgnoredCells) ? parsed.inventoryIgnoredCells.filter((cell) => typeof cell === "string") : [],
     };
   }
 
@@ -92,8 +93,14 @@ export class VaultFiles {
       const priceRows = all(db, "SELECT price_key, body FROM prices WHERE league = ?", [league]);
       const snapshot = snapshotRow ? (JSON.parse(String(snapshotRow.body)) as StashSnapshot | null) : null;
       const prices: Record<string, PriceQuote> = {};
-      for (const row of priceRows) prices[String(row.price_key)] = JSON.parse(String(row.body)) as PriceQuote;
-      return { snapshot, prices };
+      const uniquePrices: Record<string, PriceQuote> = {};
+      for (const row of priceRows) {
+        const key = String(row.price_key);
+        const quote = JSON.parse(String(row.body)) as PriceQuote;
+        if (key.startsWith("unique:")) uniquePrices[key.slice("unique:".length)] = quote;
+        else prices[key] = quote;
+      }
+      return { snapshot, prices, uniquePrices };
     } finally {
       db.close();
     }
@@ -114,6 +121,13 @@ export class VaultFiles {
         db.run("INSERT OR REPLACE INTO prices (league, price_key, body) VALUES (?, ?, ?)", [
           league,
           priceKey,
+          JSON.stringify(quote),
+        ]);
+      }
+      for (const [priceKey, quote] of Object.entries(vault.uniquePrices ?? {})) {
+        db.run("INSERT OR REPLACE INTO prices (league, price_key, body) VALUES (?, ?, ?)", [
+          league,
+          `unique:${priceKey}`,
           JSON.stringify(quote),
         ]);
       }

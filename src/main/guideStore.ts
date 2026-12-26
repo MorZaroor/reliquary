@@ -26,9 +26,14 @@ function storeTreeImage(root: string, guideId: string, variantId: string, image:
   return name;
 }
 
+function previousFile(root: string, id: string): string {
+  return path.join(root, "guides", `${safeId(id)}.prev.json`);
+}
+
 export function writeGuide(root: string, id: string, document: GuideDocument): void {
   const file = guideFile(root, id);
   mkdirSync(path.dirname(file), { recursive: true });
+  if (existsSync(file)) writeFileSync(previousFile(root, id), readFileSync(file));
   const stored: GuideDocument = {
     ...document,
     variants: document.variants.map((variant) => ({
@@ -62,9 +67,17 @@ export function rememberGuideSource(root: string, id: string, sourceId: string):
   writeFileSync(file, JSON.stringify(document));
 }
 
+export function readPreviousGuide(root: string, id: string): GuideDocument | null {
+  const file = previousFile(root, id);
+  if (!existsSync(file)) return null;
+  return JSON.parse(readFileSync(file, "utf8")) as GuideDocument;
+}
+
 export function deleteGuide(root: string, id: string): void {
   const file = guideFile(root, id);
   if (existsSync(file)) rmSync(file);
+  const previous = previousFile(root, id);
+  if (existsSync(previous)) rmSync(previous);
   const dir = treeDir(root, id);
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
 }

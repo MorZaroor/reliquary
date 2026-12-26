@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { placeSpecialItems, specialSlotKey } from "../core/currencySlots";
 import type { ItemSnapshot, PriceQuote, StashTab } from "../core/types";
 import { StashCell } from "./itemCard";
 import { fitScale, useStageBox } from "./stageBox";
@@ -155,14 +156,6 @@ function naturalSize(layout: LayoutId, slots: Slot[]) {
   };
 }
 
-function slotName(slot: Slot): string {
-  return slot.name.trim().toLowerCase();
-}
-
-function itemNames(item: ItemSnapshot): string[] {
-  return [item.baseType, item.name].map((name) => name.trim().toLowerCase()).filter(Boolean);
-}
-
 export function SpecialBoard({
   tab,
   items,
@@ -181,18 +174,8 @@ export function SpecialBoard({
   const layout = specialLayoutFor(tab) ?? "currency";
   const slots = slotsFor(layout);
   const placed = items.filter((item) => item.tabId === tab.id);
-  const byName = new Map<string, ItemSnapshot>();
-  const unplaced: ItemSnapshot[] = [];
-  for (const item of placed) {
-    const names = itemNames(item);
-    const slot = slots.find((entry) => names.includes(slotName(entry)));
-    if (!slot || byName.has(slotName(slot))) {
-      unplaced.push(item);
-      continue;
-    }
-    byName.set(slotName(slot), item);
-  }
-  const order = [...byName.values(), ...unplaced].map((item) => item.instanceId);
+  const { bySlot, unplaced } = placeSpecialItems(layout, slots, placed);
+  const order = [...bySlot.values(), ...unplaced].map((item) => item.instanceId);
   const { ref, box } = useStageBox();
   const natural = naturalSize(layout, slots);
   const scale = fitScale(box.width, box.height, natural.width, natural.height);
@@ -216,7 +199,7 @@ export function SpecialBoard({
             <div key={`${slot.x},${slot.y}`} className="slot" style={{ left: slot.x * scale, top: slot.y * scale, width: size, height: size }} />
           ))}
           {slots.map((slot) => {
-            const item = slot.name ? byName.get(slotName(slot)) : undefined;
+            const item = bySlot.get(specialSlotKey(slot));
             if (!item) return null;
             return (
               <StashCell

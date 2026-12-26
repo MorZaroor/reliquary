@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isInventoryCurrency, quoteForItem, shouldAutoPriceInventoryItem } from "./inventory.js";
+import { isInventoryCurrency, itemIsIgnored, quoteForItem, shouldAutoPriceInventoryItem } from "./inventory.js";
 import type { ItemSnapshot, PriceQuote } from "./types.js";
 
 function item(mods: { implicit?: string[]; lines?: string[] }, priceKey = "current"): ItemSnapshot {
@@ -95,6 +95,17 @@ test("two exact prices for the same mods are left alone", () => {
     b: quote({ priceKey: "b", linesUsed: ["+15 to Strength", "29% increased Spell Damage", "+16% to Chaos Resistance"], linesSkipped: [] }),
   };
   assert.equal(quoteForItem(amber, prices), undefined);
+});
+
+test("ignored bag cells skip auto pricing", () => {
+  const gloves = item({ lines: ["Gain 59 Life per enemy killed"] });
+  gloves.x = 2;
+  gloves.y = 1;
+  gloves.w = 2;
+  gloves.h = 2;
+  assert.equal(itemIsIgnored(gloves, ["2,1"]), true);
+  assert.equal(shouldAutoPriceInventoryItem(gloves, ["2,1"]), false);
+  assert.equal(shouldAutoPriceInventoryItem(gloves, ["0,0"]), true);
 });
 
 test("the price stored for the current item wins", () => {

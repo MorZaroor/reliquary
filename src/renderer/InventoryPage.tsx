@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
 import { comparePriceDesc, formatAmount, formatQuote } from "../core/format";
-import { isInventoryCurrency, quoteForItem } from "../core/inventory";
+import { inventoryCellKey, isInventoryCurrency, itemIsIgnored, quoteForItem } from "../core/inventory";
 import type { AppState, ItemSnapshot, PriceQuote, StashSnapshot } from "../core/types";
 import { displayName, ItemHover, ItemMark, ItemStats, ItemThumb } from "./itemCard";
 
@@ -22,16 +22,38 @@ export function InventoryPage({ state }: { state: AppState }) {
   const [tradeError, setTradeError] = useState<string | null>(null);
   const [hover, setHover] = useState<{ item: ItemSnapshot; x: number; y: number } | null>(null);
   const [selected, setSelected] = useState<Selection | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draftIgnored, setDraftIgnored] = useState<string[] | null>(null);
+  const drag = useRef<{ startX: number; startY: number; ignore: boolean } | null>(null);
+  const ignored = draftIgnored ?? state.settings.inventoryIgnoredCells ?? [];
+  const ignoredSet = new Set(ignored);
+  const draftRef = useRef(draftIgnored);
+  const editingRef = useRef(editing);
+  draftRef.current = draftIgnored;
+  editingRef.current = editing;
   const scanBaseline = useRef<StashSnapshot | null>(null);
   const status = inventoryStatus(state, scanning);
   const picked = findSelected(state, selected);
-  const hoverQuote = hover ? priceText(hover.item, quoteForItem(hover.item, state.prices)) : null;
+  const hoverQuote = hover ? priceText(hover.item, quoteForItem(hover.item, state.prices), itemIsIgnored(hover.item, ignoredSet)) : null;
 
   useEffect(() => {
     if (!scanning) return;
     if (state.inventory.snapshot !== scanBaseline.current) setScanning(false);
     else if (state.inventory.message && !state.inventory.message.startsWith("Auto watch is idle")) setScanning(false);
   }, [scanning, state.inventory.snapshot, state.inventory.message]);
+
+  useEffect(() => {
+    if (!editing) return;
+    const stop = () => {
+      drag.current = null;
+    };
+    window.addEventListener("mouseup", stop);
+    return () => window.removeEventListener("mouseup", stop);
+  }, [editing]);
+
+  useEffect(() => () => {
+    if (editingRef.current) void api.updateSettings({ inventoryIgnoredCells: draftRef.current ?? [] });
+  }, []);
 
   async function setThreshold(value: number) {
     await api.updateSettings({ inventoryDropThreshold: Math.max(0, value) });
@@ -46,6 +68,40 @@ export function InventoryPage({ state }: { state: AppState }) {
     setScanning(true);
     setHover(null);
     void api.forceInventoryCheck().catch(() => setScanning(false));
+  }
+
+  function priceBag(mode: "all" | "unpriced") {
+    void api.priceInventory(mode);
+  }
+
+  async function toggleEdit() {
+    if (!editing) {
+      setDraftIgnored([...(state.settings.inventoryIgnoredCells ?? [])]);
+      setEditing(true);
+      setSelected(null);
+      return;
+    }
+    await api.updateSettings({ inventoryIgnoredCells: draftIgnored ?? [] });
+    setDraftIgnored(null);
+    setEditing(false);
+  }
+
+  function paintCells(x0: number, y0: number, x1: number, y1: number, ignore: boolean) {
+    const left = Math.min(x0, x1);
+    const right = Math.max(x0, x1);
+    const top = Math.min(y0, y1);
+    const bottom = Math.max(y0, y1);
+    setDraftIgnored((current) => {
+      const next = new Set(current ?? ignored);
+      for (let y = top; y <= bottom; y += 1) {
+        for (let x = left; x <= right; x += 1) {
+          const key = inventoryCellKey(x, y);
+          if (ignore) next.add(key);
+          else next.delete(key);
+        }
+      }
+      return [...next];
+    });
   }
 
   const occupied = new Set<string>();
@@ -96,6 +152,11 @@ export function InventoryPage({ state }: { state: AppState }) {
             <button type="button" className="primary" disabled={scanning} onClick={forceCheck}>
               {scanning ? "Scanning…" : "Force check"}
             </button>
+            <button type="button" disabled={scanning || editing} onClick={() => priceBag("all")}>Price all</button>
+            <button type="button" disabled={scanning || editing} onClick={() => priceBag("unpriced")}>Price unpriced</button>
+            <button type="button" className={editing ? "on" : ""} aria-pressed={editing} onClick={() => void toggleEdit()}>
+              Edit mode
+            </button>
             <span className={status.kind === "error" ? "queue error" : "muted"}>{status.text}</span>
           </div>
           {state.inventory.message && (
@@ -105,15 +166,35 @@ export function InventoryPage({ state }: { state: AppState }) {
           )}
           <div className="inventory-stage">
             <div
-              className={`inventory-grid${scanning ? " scanning" : ""}`}
+              className={`inventory-grid${scanning ? " scanning" : ""}${editing ? " editing" : ""}`}
               style={{ gridTemplateColumns: `repeat(${COLS}, ${CELL}px)`, gridTemplateRows: `repeat(${ROWS}, ${CELL}px)` }}
-              onMouseLeave={() => setHover(null)}
+              onMouseLeave={() => {
+                setHover(null);
+              }}
             >
               {Array.from({ length: COLS * ROWS }, (_, index) => {
                 const x = index % COLS;
                 const y = Math.floor(index / COLS);
-                if (occupied.has(`${x},${y}`)) return null;
-                return <div key={`${x}-${y}`} className="inventory-cell" style={{ gridColumn: x + 1, gridRow: y + 1 }} />;
+                const ignoredCell = ignoredSet.has(inventoryCellKey(x, y));
+                if (occupied.has(`${x},${y}`) && !editing) return null;
+                return (
+                  <div
+                    key={`${x}-${y}`}
+                    className={`inventory-cell${ignoredCell ? " ignored" : ""}`}
+                    style={{ gridColumn: x + 1, gridRow: y + 1 }}
+                    onMouseDown={(event) => {
+                      if (!editing) return;
+                      event.preventDefault();
+                      const ignore = !ignoredSet.has(inventoryCellKey(x, y));
+                      drag.current = { startX: x, startY: y, ignore };
+                      paintCells(x, y, x, y, ignore);
+                    }}
+                    onMouseEnter={() => {
+                      if (!editing || !drag.current) return;
+                      paintCells(drag.current.startX, drag.current.startY, x, y, drag.current.ignore);
+                    }}
+                  />
+                );
               })}
               {items.map((item) => (
                 <InventoryItem
@@ -121,6 +202,8 @@ export function InventoryPage({ state }: { state: AppState }) {
                   item={item}
                   threshold={threshold}
                   prices={state.prices}
+                  ignored={itemIsIgnored(item, ignoredSet)}
+                  editing={editing}
                   selected={selected?.source === "bag" && selected.id === item.instanceId}
                   onSelect={() => toggleSelect(setSelected, { source: "bag", id: item.instanceId, index: 0 })}
                   onHover={(x, y) => setHover({ item, x, y })}
@@ -163,10 +246,15 @@ export function InventoryPage({ state }: { state: AppState }) {
         <aside className="inventory-side">
           {picked && (
             <div className="inventory-stats">
-              <ItemStats item={picked} price={priceText(picked, quoteForItem(picked, state.prices))} />
-              <button type="button" className="trade-search" onClick={() => void openTradeSearch(picked, setTradeError)}>
-                Trade search
-              </button>
+              <ItemStats item={picked} price={priceText(picked, quoteForItem(picked, state.prices), itemIsIgnored(picked, ignoredSet))} />
+              <div className="inventory-item-actions">
+                <button type="button" className="trade-search" onClick={() => void openTradeSearch(picked, setTradeError)}>
+                  Trade search
+                </button>
+                <button type="button" onClick={() => void api.priceInventoryItem(picked.instanceId)}>
+                  Price check
+                </button>
+              </div>
               {tradeError && <p className="queue error">{tradeError}</p>}
             </div>
           )}
@@ -208,9 +296,10 @@ function exactQuote(quote: PriceQuote | undefined): PriceQuote | undefined {
   return quote;
 }
 
-function priceText(item: ItemSnapshot, quote: PriceQuote | undefined): string {
+function priceText(item: ItemSnapshot, quote: PriceQuote | undefined, ignored = false): string {
   if (isInventoryCurrency(item)) return "Currency";
   if (!item.identified) return "ID first";
+  if (ignored) return "Ignored";
   if (!quote) return "Unpriced";
   const text = formatQuote(quote);
   if (quote.linesSkipped.length > 0) return `${text} · not an exact match (${quote.linesSkipped.length} mods skipped)`;
@@ -222,6 +311,8 @@ function InventoryItem({
   threshold,
   prices,
   selected,
+  ignored,
+  editing,
   onSelect,
   onHover,
 }: {
@@ -229,6 +320,8 @@ function InventoryItem({
   threshold: number;
   prices: AppState["prices"];
   selected: boolean;
+  ignored: boolean;
+  editing: boolean;
   onSelect: () => void;
   onHover: (x: number, y: number) => void;
 }) {
@@ -242,10 +335,11 @@ function InventoryItem({
   return (
     <button
       type="button"
-      className={`inventory-item rarity-${item.rarity.toLowerCase()}${skipPrice ? " not-priced" : ""}${junk ? " drop-junk" : ""}${selected ? " selected" : ""}`}
+      className={`inventory-item rarity-${item.rarity.toLowerCase()}${skipPrice ? " not-priced" : ""}${junk ? " drop-junk" : ""}${selected ? " selected" : ""}${ignored ? " ignored" : ""}${editing ? " editing" : ""}`}
       style={{ gridColumn: `${item.x + 1} / span ${w}`, gridRow: `${item.y + 1} / span ${h}` }}
       onClick={(event) => {
         event.stopPropagation();
+        if (editing) return;
         onSelect();
       }}
       onMouseEnter={(event) => onHover(event.clientX, event.clientY)}
@@ -258,7 +352,7 @@ function InventoryItem({
           <strong>{formatAmount(listed.amount)}</strong>
           <small>{listed.currency}</small>
         </span>
-      ) : item.identified && !currency ? <span className="inv-tag">Unpriced</span> : null}
+      ) : ignored && item.identified && !currency ? <span className="inv-tag">Ignored</span> : item.identified && !currency ? <span className="inv-tag">Unpriced</span> : null}
     </button>
   );
 }

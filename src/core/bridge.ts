@@ -10,6 +10,9 @@ export interface ReliquaryBridge {
   updateSettings(patch: Partial<Settings>): Promise<AppState>;
   scanNow(): Promise<AppState>;
   forceInventoryCheck(): Promise<AppState>;
+  priceInventory(mode: "all" | "unpriced"): Promise<AppState>;
+  priceInventoryItem(instanceId: string): Promise<AppState>;
+  refreshKnownUniques(): Promise<AppState>;
   select(ids: string[], mode?: "replace" | "toggle"): Promise<AppState>;
   enqueueSelected(strategy?: Strategy): Promise<AppState>;
   enqueueItems(ids: string[], strategy?: Strategy): Promise<AppState>;
@@ -34,11 +37,15 @@ export interface ReliquaryBridge {
   completeTradeChallenge(): Promise<boolean>;
   readGuide(id: string): Promise<GuideDocument | null>;
   readPassiveTree(): Promise<PassiveTreeData>;
+  readAtlasTree(): Promise<import("./atlasTree.js").AtlasTreeData>;
   readClassBackdrop(className: string): Promise<ClassBackdrop | null>;
   readGroupRing(): Promise<ClassBackdrop | null>;
   readEconomy(league: string, category: string): Promise<EconomySnapshot | null>;
+  readAllEconomy(league: string): Promise<EconomySnapshot[]>;
+  readEconomyCategories(league: string): Promise<import("./economy.js").EconomyCategory[]>;
   refreshEconomy(league: string, category: string): Promise<EconomySnapshot>;
   refreshAllEconomy(league: string): Promise<number>;
+  readGuideDiff(id: string): Promise<import("./guides.js").GuideDiff | null>;
   readEconomyItems(): Promise<Record<string, EconomyItemInfo>>;
   fetchGuide(id: string, url: string): Promise<GuideDocument>;
   deleteGuide(id: string): Promise<void>;

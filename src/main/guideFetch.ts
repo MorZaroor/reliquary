@@ -127,6 +127,43 @@ async function copyTrees(win: BrowserWindow, document: GuideDocument): Promise<v
   }
 }
 
+const ATLAS_READY = `Boolean([...document.querySelectorAll("h2")].find((el) => el.textContent.trim() === "Atlas Tree"))`;
+
+const ATLAS_NODES = `(() => {
+  const heading = [...document.querySelectorAll("h2")].find((el) => el.textContent.trim() === "Atlas Tree");
+  const section = heading && (heading.closest("section") || heading.parentElement);
+  if (!section) return [];
+  const names = [];
+  const seen = new Set();
+  for (const node of section.querySelectorAll("[aria-label], img[alt], [role='presentation']")) {
+    const name = (node.getAttribute("aria-label") || node.getAttribute("alt") || node.textContent || "").trim();
+    if (!name || name.length > 80 || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
+})()`;
+
+async function copyAtlas(win: BrowserWindow, document: GuideDocument): Promise<void> {
+  if (!document.variants.some((variant) => variant.atlas)) return;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (await win.webContents.executeJavaScript(ATLAS_READY)) break;
+    await delay(300);
+  }
+  await win.webContents.executeJavaScript(`(() => {
+    const heading = [...document.querySelectorAll("h2")].find((el) => el.textContent.trim() === "Atlas Tree");
+    heading && heading.scrollIntoView({ block: "center" });
+  })()`, true);
+  await delay(600);
+  for (const variant of document.variants) {
+    if (!variant.atlas || win.isDestroyed()) continue;
+    await win.webContents.executeJavaScript(treeRectScript(variant.title), true);
+    await delay(400);
+    const names = await win.webContents.executeJavaScript(ATLAS_NODES, true) as string[];
+    if (names.length) variant.atlas.names = names;
+  }
+}
+
 /** Reads the build document once. The window is only shown if the site asks for a check. */
 export function fetchGuideDocument(url: string, parent: BrowserWindow | null): Promise<GuideDocument> {
   const allowed = parseGuideUrl(url);
@@ -180,6 +217,11 @@ export function fetchGuideDocument(url: string, parent: BrowserWindow | null): P
           await Promise.race([copyTrees(win, document), delay(40000)]);
         } catch {
           // The written guide is still useful without the tree picture.
+        }
+        try {
+          await Promise.race([copyAtlas(win, document), delay(20000)]);
+        } catch {
+          // Allocated atlas ids are still useful without the node names.
         }
         finish(undefined, document);
       } catch {
