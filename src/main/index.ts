@@ -14,7 +14,7 @@ import { resolveStrategy } from "../core/strategy.js";
 import { fetchGuideDocument } from "./guideFetch.js";
 import { saveGuideBuild } from "./buildExport.js";
 import { deleteGuide, readGuide, readPreviousGuide, writeGuide } from "./guideStore.js";
-import { readAllSavedEconomy, readEconomyCategories, readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
+import { readAllSavedEconomy, readEconomyCategories, readEconomyRefreshProgress, readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
 import { diffGuides } from "../core/guideDiff.js";
 import { ECONOMY_ALL } from "../core/economy.js";
 import { readEconomyItems } from "./economyItems.js";
@@ -458,6 +458,8 @@ async function handle(event: IpcMainInvokeEvent, method: string, payload?: unkno
       await ledger.applyMarketPrices();
       return total;
     }
+    case "readEconomyRefreshProgress":
+      return readEconomyRefreshProgress();
     case "readEconomyItems":
       return readEconomyItems(dataRoot);
     case "fetchGuide": {

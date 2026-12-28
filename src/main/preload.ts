@@ -43,6 +43,7 @@ const bridge: ReliquaryBridge = {
   readEconomyCategories: (league) => ipcRenderer.invoke("reliquary", "readEconomyCategories", league),
   refreshEconomy: (league, category) => ipcRenderer.invoke("reliquary", "refreshEconomy", { league, category }),
   refreshAllEconomy: (league) => ipcRenderer.invoke("reliquary", "refreshAllEconomy", { league }),
+  readEconomyRefreshProgress: () => ipcRenderer.invoke("reliquary", "readEconomyRefreshProgress"),
   readGuideDiff: (id) => ipcRenderer.invoke("reliquary", "readGuideDiff", id),
   readEconomyItems: () => ipcRenderer.invoke("reliquary", "readEconomyItems"),
   fetchGuide: (id, url) => ipcRenderer.invoke("reliquary", "fetchGuide", { id, url }),

@@ -7,6 +7,7 @@ import {
   economyLabel,
   parseEconomy,
   type EconomyCategory,
+  type EconomyRefreshProgress,
   type EconomyRefreshStep,
   type EconomySnapshot,
 } from "../core/economy.js";
@@ -186,6 +187,17 @@ function refusedStatus(error: unknown): number | null {
 }
 
 let bulkRunning = false;
+let bulkStep: EconomyRefreshStep | null = null;
+
+function noteBulkStep(step: EconomyRefreshStep, onStep?: (step: EconomyRefreshStep) => void): void {
+  bulkStep = step;
+  onStep?.(step);
+}
+
+/** The in-flight Refresh all, if one is running, so the Economy page can restore the button. */
+export function readEconomyRefreshProgress(): EconomyRefreshProgress {
+  return { running: bulkRunning, step: bulkRunning ? bulkStep : null };
+}
 
 /** Saves every category, one request at a time, with a pause between them. */
 export async function refreshAllSavedEconomy(
@@ -203,13 +215,14 @@ export async function refreshAllSavedEconomy(
   const fetchImpl = options.fetchImpl ?? fetch;
   const pause = options.pause ?? wait;
   bulkRunning = true;
+  bulkStep = null;
   try {
     const categories = await discoverEconomyCategories(root, name, fetchImpl, pause);
     const total = categories.length;
     for (let index = 0; index < total; index += 1) {
       const entry = categories[index]!;
       if (index > 0) await pause(ECONOMY_REFRESH_GAP_MS);
-      options.onStep?.({ league: name, category: entry.id, label: entry.label, index, total, snapshot: null });
+      noteBulkStep({ league: name, category: entry.id, label: entry.label, index, total, snapshot: null }, options.onStep);
       let snapshot: EconomySnapshot;
       try {
         snapshot = await refreshSavedEconomy(root, name, entry.id, fetchImpl);
@@ -218,10 +231,11 @@ export async function refreshAllSavedEconomy(
         await pause(ECONOMY_REFRESH_BACKOFF_MS);
         snapshot = await refreshSavedEconomy(root, name, entry.id, fetchImpl);
       }
-      options.onStep?.({ league: name, category: entry.id, label: entry.label, index, total, snapshot });
+      noteBulkStep({ league: name, category: entry.id, label: entry.label, index, total, snapshot }, options.onStep);
     }
     return total;
   } finally {
     bulkRunning = false;
+    bulkStep = null;
   }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { economyCategory, economyIcon, economyValue, formatEconomyAmount, parseEconomy } from "./economy.js";
+import { ECONOMY_CATEGORIES, economyCategory, economyIcon, economyRefreshAllLabel, economyValue, formatEconomyAmount, parseEconomy } from "./economy.js";
 
 test("an exchange overview becomes searchable prices", () => {
   const snapshot = parseEconomy("Forbidden Rites", "Currency", {
@@ -96,4 +96,16 @@ test("a unique stash overview keeps the base type and corruption", () => {
   assert.equal(snapshot.items[0]?.baseType, "Leather Belt");
   assert.equal(snapshot.items[0]?.corrupted, false);
   assert.equal(snapshot.items[0]?.chaos, 96);
+});
+
+test("refresh all progress names the current category and count", () => {
+  assert.equal(economyRefreshAllLabel(null), `1/${ECONOMY_CATEGORIES.length}`);
+  assert.equal(economyRefreshAllLabel({
+    league: "Forbidden Rites",
+    category: "Fragments",
+    label: "Fragments",
+    index: 1,
+    total: 24,
+    snapshot: null,
+  }), "Fragments 2/24");
 });

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { ECONOMY_CATEGORIES } from "../core/economy.js";
-import { ECONOMY_REFRESH_BACKOFF_MS, ECONOMY_REFRESH_GAP_MS, readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
+import { ECONOMY_REFRESH_BACKOFF_MS, ECONOMY_REFRESH_GAP_MS, readEconomyRefreshProgress, readSavedEconomy, refreshAllSavedEconomy, refreshSavedEconomy } from "./economyStore.js";
 
 test("refresh saves a category and the next open reads it back", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "reliquary-economy-"));
@@ -61,4 +61,44 @@ test("a full refresh asks for one category at a time and waits between them", as
   assert.equal(fragments?.items[0]?.name, "Fragments");
   const currency = await readSavedEconomy(root, "Forbidden Rites", "Currency");
   assert.equal(currency?.items[0]?.divine, 1);
+});
+
+test("a full refresh keeps its current category until it finishes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "reliquary-economy-"));
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered: (() => void) | undefined;
+  const sawCurrency = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let hangCurrency = false;
+  const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+    const type = new URL(String(input)).searchParams.get("type") ?? "";
+    if (hangCurrency && type === "Currency") {
+      entered?.();
+      await held;
+    }
+    return new Response(JSON.stringify({
+      items: [{ id: type, name: type }],
+      lines: [{ id: type, primaryValue: 1 }],
+    }));
+  }) as typeof fetch;
+  const refresh = refreshAllSavedEconomy(root, "Forbidden Rites", {
+    fetchImpl,
+    pause: async () => undefined,
+    onStep: (step) => {
+      if (step.category === "Currency" && !step.snapshot) hangCurrency = true;
+    },
+  });
+  await sawCurrency;
+  const mid = readEconomyRefreshProgress();
+  assert.equal(mid.running, true);
+  assert.equal(mid.step?.category, "Currency");
+  assert.equal(mid.step?.label, "Currency");
+  await assert.rejects(() => refreshAllSavedEconomy(root, "Forbidden Rites", { fetchImpl, pause: async () => undefined }), /already running/);
+  release?.();
+  await refresh;
+  assert.deepEqual(readEconomyRefreshProgress(), { running: false, step: null });
 });
