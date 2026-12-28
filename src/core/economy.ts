@@ -61,6 +61,18 @@ export interface EconomyRefreshStep {
   snapshot: EconomySnapshot | null;
 }
 
+/** Whether a full price refresh is running, and the last category step if one has started. */
+export interface EconomyRefreshProgress {
+  running: boolean;
+  step: EconomyRefreshStep | null;
+}
+
+/** Button text for Refresh all: the opening count, then the current category. */
+export function economyRefreshAllLabel(step: EconomyRefreshStep | null | undefined): string {
+  if (!step) return `1/${ECONOMY_CATEGORIES.length}`;
+  return `${step.label} ${step.index + 1}/${step.total}`;
+}
+
 export interface EconomyCoin {
   name: string;
   icon: string | null;

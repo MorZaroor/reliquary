@@ -167,6 +167,9 @@ function wrap(app: ReliquaryApp): ReliquaryBridge {
     async refreshAllEconomy() {
       throw new Error("Economy prices load in the Reliquary window.");
     },
+    async readEconomyRefreshProgress() {
+      return { running: false, step: null };
+    },
     async readGuideDiff() {
       return null;
     },

@@ -45,6 +45,7 @@ export interface ReliquaryBridge {
   readEconomyCategories(league: string): Promise<import("./economy.js").EconomyCategory[]>;
   refreshEconomy(league: string, category: string): Promise<EconomySnapshot>;
   refreshAllEconomy(league: string): Promise<number>;
+  readEconomyRefreshProgress(): Promise<import("./economy.js").EconomyRefreshProgress>;
   readGuideDiff(id: string): Promise<import("./guides.js").GuideDiff | null>;
   readEconomyItems(): Promise<Record<string, EconomyItemInfo>>;
   fetchGuide(id: string, url: string): Promise<GuideDocument>;

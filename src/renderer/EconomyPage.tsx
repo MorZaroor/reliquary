@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { bridge } from "./bridge-client";
 import { useVisibleRows } from "./virtualRows";
 import {
@@ -14,6 +14,13 @@ import {
   type EconomyListing,
   type EconomySnapshot,
 } from "../core/economy";
+import {
+  getEconomyRefreshAllState,
+  startEconomyRefreshAll,
+  subscribeEconomyRefreshAll,
+  syncEconomyRefreshProgress,
+  watchEconomyRefreshAll,
+} from "./economyRefresh";
 import type { EconomyItemInfo } from "../core/economyItems";
 import { formatAmount } from "../core/format";
 
@@ -76,8 +83,10 @@ export function EconomyPage({ league }: { league: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLTableRowElement>(null);
   const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState<"one" | "all" | null>(null);
-  const [bulkLabel, setBulkLabel] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"one" | null>(null);
+  const refreshAllState = useSyncExternalStore(subscribeEconomyRefreshAll, getEconomyRefreshAllState);
+  const refreshAllRunning = refreshAllState.running;
+  const seenRefreshFinish = useRef(refreshAllState.finishedAt);
   const categoryRef = useRef(category);
   const leagueRef = useRef(league);
   categoryRef.current = category;
@@ -92,12 +101,36 @@ export function EconomyPage({ league }: { league: string }) {
   const divineCoin = currencies.divine ?? { name: "Divine Orb", icon: null };
   const chaosCoin = currencies.chaos ?? { name: "Chaos Orb", icon: null };
 
+  useEffect(() => {
+    watchEconomyRefreshAll();
+    void api.readEconomyRefreshProgress().then(syncEconomyRefreshProgress).catch(() => undefined);
+  }, []);
+
   useEffect(() => api.onEconomyRefresh((step) => {
-    setBulkLabel(`${step.label} ${step.index + 1}/${step.total}`);
     if (step.snapshot && step.league === leagueRef.current && step.category === categoryRef.current) {
       setSnapshot(step.snapshot);
     }
   }), []);
+
+  useEffect(() => {
+    if (refreshAllState.error) setError(refreshAllState.error);
+  }, [refreshAllState.error]);
+
+  useEffect(() => {
+    if (!refreshAllState.finishedAt || refreshAllState.finishedAt === seenRefreshFinish.current) return;
+    seenRefreshFinish.current = refreshAllState.finishedAt;
+    if (refreshAllState.error) return;
+    let gone = false;
+    void api.readEconomyCategories(leagueRef.current).then((saved) => {
+      if (!gone && saved.length) setCategories(saved);
+    }).catch(() => undefined);
+    void api.readEconomy(leagueRef.current, categoryRef.current).then((saved) => {
+      if (!gone) setSnapshot(saved);
+    }).catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [refreshAllState.finishedAt, refreshAllState.error]);
 
   useEffect(() => {
     let gone = false;
@@ -193,19 +226,14 @@ export function EconomyPage({ league }: { league: string }) {
   }
 
   async function refreshAll() {
-    setBusy("all");
     setError(null);
-    setBulkLabel(`1/${ECONOMY_CATEGORIES.length}`);
     try {
-      await api.refreshAllEconomy(league);
+      await startEconomyRefreshAll(league);
       setCategories(await api.readEconomyCategories(leagueRef.current));
       const saved = await api.readEconomy(leagueRef.current, categoryRef.current);
       setSnapshot(saved);
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : "The prices could not be loaded.");
-    } finally {
-      setBusy(null);
-      setBulkLabel(null);
     }
   }
 
@@ -249,11 +277,11 @@ export function EconomyPage({ league }: { league: string }) {
             <p className="muted">{league}{current ? ` · ${current.items.length} ${whenSaved(current.fetchedAt)}` : loading ? " · reading saved prices" : " · not saved yet"}</p>
           </div>
           <div className="economy-actions">
-            <button type="button" className="primary" onClick={() => void refresh()} disabled={busy !== null || !league}>
+            <button type="button" className="primary" onClick={() => void refresh()} disabled={busy !== null || refreshAllRunning || !league}>
               {busy === "one" ? "Refreshing…" : "Refresh"}
             </button>
-            <button type="button" onClick={() => void refreshAll()} disabled={busy !== null || !league}>
-              {busy === "all" ? (bulkLabel ?? "Refreshing all…") : "Refresh all"}
+            <button type="button" onClick={() => void refreshAll()} disabled={busy !== null || refreshAllRunning || !league}>
+              {refreshAllRunning ? (refreshAllState.label ?? "Refreshing all…") : "Refresh all"}
             </button>
           </div>
         </div>
