@@ -1,4 +1,65 @@
-import type { ItemSnapshot, PriceQuote, StashSnapshot } from "./types.js";
+import type { ItemSnapshot, PriceCurrency, PriceQuote, StashSnapshot } from "./types.js";
+
+export interface CurrencyDisplayRates {
+  exaltedPerDivine: number | null;
+  chaosPerDivine: number | null;
+}
+
+function currencyName(currency: string): string {
+  return currency.trim().toLowerCase().replace(/ orb$/, "");
+}
+
+function isDivineCurrency(currency: string): boolean {
+  return currencyName(currency) === "divine";
+}
+
+function isTradeOrbCurrency(currency: string): boolean {
+  const name = currencyName(currency);
+  return name === "exalted" || name === "chaos";
+}
+
+/** Convert a stored divine price with league Currency rates. Trade quotes already in exalted or chaos stay as listed. */
+export function displayQuoteAmount(
+  quote: PriceQuote,
+  display: PriceCurrency,
+  rates: CurrencyDisplayRates,
+): { amount: number; currency: string } {
+  if (isTradeOrbCurrency(quote.currency) || !isDivineCurrency(quote.currency)) {
+    return { amount: quote.amount, currency: quote.currency };
+  }
+  const divine = quote.divine ?? quote.amount;
+  if (display === "exalted" && rates.exaltedPerDivine) {
+    return { amount: divine * rates.exaltedPerDivine, currency: "exalted" };
+  }
+  if (display === "chaos" && rates.chaosPerDivine) {
+    return { amount: divine * rates.chaosPerDivine, currency: "chaos" };
+  }
+  return { amount: divine, currency: "divine" };
+}
+
+export function formatDisplayQuote(
+  quote: PriceQuote,
+  display: PriceCurrency = "divine",
+  rates: CurrencyDisplayRates = { exaltedPerDivine: null, chaosPerDivine: null },
+): string {
+  const shown = displayQuoteAmount(quote, display, rates);
+  if (shown.currency === quote.currency && shown.amount === quote.amount) return formatQuote(quote);
+  return `${formatAmount(shown.amount)} ${shown.currency}`;
+}
+
+export function formatWorthTotal(
+  divine: number,
+  display: PriceCurrency = "divine",
+  rates: CurrencyDisplayRates = { exaltedPerDivine: null, chaosPerDivine: null },
+): string {
+  if (display === "exalted" && rates.exaltedPerDivine) {
+    return `≈ ${formatAmount(divine * rates.exaltedPerDivine)} exalted`;
+  }
+  if (display === "chaos" && rates.chaosPerDivine) {
+    return `≈ ${formatAmount(divine * rates.chaosPerDivine)} chaos`;
+  }
+  return `≈ ${divine.toFixed(2)} divine`;
+}
 
 export function formatAmount(value: number): string {
   if (!Number.isFinite(value)) return "—";

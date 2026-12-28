@@ -5,6 +5,7 @@ export type ResolvedStrategy = Exclude<Strategy, "auto">;
 export type NotificationMode = "in_app" | "desktop" | "desktop_sound";
 export type LifecycleMode = "manual" | "session" | "with_game";
 export type VaultView = "grid" | "table";
+export type PriceCurrency = "divine" | "exalted" | "chaos";
 export type InventoryWatchMode = "off" | "auto_map";
 export type ItemIcon = "tablet" | "currency" | "gear" | "unique" | "gem" | "map";
 export type Confidence = "high" | "medium" | "low";
@@ -37,6 +38,8 @@ export interface Settings {
   inventoryIgnoredCells: string[];
   guides: SavedGuide[];
   activeGuideId: string | null;
+  /** Orb used when Vault and Inventory show a divine price. */
+  priceCurrency: PriceCurrency;
 }
 
 export interface LiveSearch {
@@ -203,6 +206,8 @@ export interface AppState {
   leagues: string[];
   tradeGate?: TradeGateState;
   inventory: InventoryState;
+  /** League Currency rates used to convert a displayed divine price. */
+  currencyRates: { exaltedPerDivine: number | null; chaosPerDivine: number | null };
 }
 
 export interface StashDiff {
@@ -238,6 +243,7 @@ export const DEFAULT_SETTINGS: Settings = {
   inventoryIgnoredCells: [],
   guides: [],
   activeGuideId: null,
+  priceCurrency: "divine",
 };
 
 export const DEFAULT_INVENTORY_STATE: InventoryState = {

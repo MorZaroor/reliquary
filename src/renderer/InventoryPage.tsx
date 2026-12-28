@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
-import { comparePriceDesc, formatAmount, formatQuote } from "../core/format";
+import { comparePriceDesc, displayQuoteAmount, formatAmount, formatDisplayQuote } from "../core/format";
 import { inventoryCellKey, isInventoryCurrency, itemIsIgnored, quoteForItem } from "../core/inventory";
 import type { AppState, ItemSnapshot, PriceQuote, StashSnapshot } from "../core/types";
-import { displayName, ItemHover, ItemMark, ItemStats, ItemThumb } from "./itemCard";
+import { displayName, ItemHover, ItemMark, ItemStats, ItemThumb, type PriceDisplay } from "./itemCard";
 
 const api = bridge();
 
@@ -34,7 +34,11 @@ export function InventoryPage({ state }: { state: AppState }) {
   const scanBaseline = useRef<StashSnapshot | null>(null);
   const status = inventoryStatus(state, scanning);
   const picked = findSelected(state, selected);
-  const hoverQuote = hover ? priceText(hover.item, quoteForItem(hover.item, state.prices), itemIsIgnored(hover.item, ignoredSet)) : null;
+  const priceDisplay: PriceDisplay = {
+    currency: state.settings.priceCurrency ?? "divine",
+    rates: state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null },
+  };
+  const hoverQuote = hover ? priceText(hover.item, quoteForItem(hover.item, state.prices), itemIsIgnored(hover.item, ignoredSet), priceDisplay) : null;
 
   useEffect(() => {
     if (!scanning) return;
@@ -202,6 +206,7 @@ export function InventoryPage({ state }: { state: AppState }) {
                   item={item}
                   threshold={threshold}
                   prices={state.prices}
+                  display={priceDisplay}
                   ignored={itemIsIgnored(item, ignoredSet)}
                   editing={editing}
                   selected={selected?.source === "bag" && selected.id === item.instanceId}
@@ -213,6 +218,7 @@ export function InventoryPage({ state }: { state: AppState }) {
             <ItemList
               items={items}
               prices={state.prices}
+              display={priceDisplay}
               selectedId={selected?.source === "bag" ? selected.id : null}
               onSelect={(item) => toggleSelect(setSelected, { source: "bag", id: item.instanceId, index: 0 })}
             />
@@ -235,7 +241,7 @@ export function InventoryPage({ state }: { state: AppState }) {
                       onMouseLeave={() => setHover(null)}
                     >
                       <span className="history-name"><ItemThumb item={item} />{itemLabel(item)}</span>
-                      <span className="muted">{priceText(item, quoteForItem(item, state.prices))}</span>
+                      <span className="muted">{priceText(item, quoteForItem(item, state.prices), false, priceDisplay)}</span>
                     </button>
                   </li>
                 ))}
@@ -246,7 +252,7 @@ export function InventoryPage({ state }: { state: AppState }) {
         <aside className="inventory-side">
           {picked && (
             <div className="inventory-stats">
-              <ItemStats item={picked} price={priceText(picked, quoteForItem(picked, state.prices), itemIsIgnored(picked, ignoredSet))} />
+              <ItemStats item={picked} price={priceText(picked, quoteForItem(picked, state.prices), itemIsIgnored(picked, ignoredSet), priceDisplay)} />
               <div className="inventory-item-actions">
                 <button type="button" className="trade-search" onClick={() => void openTradeSearch(picked, setTradeError)}>
                   Trade search
@@ -296,12 +302,12 @@ function exactQuote(quote: PriceQuote | undefined): PriceQuote | undefined {
   return quote;
 }
 
-function priceText(item: ItemSnapshot, quote: PriceQuote | undefined, ignored = false): string {
+function priceText(item: ItemSnapshot, quote: PriceQuote | undefined, ignored = false, display?: PriceDisplay): string {
   if (isInventoryCurrency(item)) return "Currency";
   if (!item.identified) return "ID first";
   if (ignored) return "Ignored";
   if (!quote) return "Unpriced";
-  const text = formatQuote(quote);
+  const text = display ? formatDisplayQuote(quote, display.currency, display.rates) : formatDisplayQuote(quote);
   if (quote.linesSkipped.length > 0) return `${text} · not an exact match (${quote.linesSkipped.length} mods skipped)`;
   return text;
 }
@@ -310,6 +316,7 @@ function InventoryItem({
   item,
   threshold,
   prices,
+  display,
   selected,
   ignored,
   editing,
@@ -319,6 +326,7 @@ function InventoryItem({
   item: ItemSnapshot;
   threshold: number;
   prices: AppState["prices"];
+  display: PriceDisplay;
   selected: boolean;
   ignored: boolean;
   editing: boolean;
@@ -327,6 +335,7 @@ function InventoryItem({
 }) {
   const quote = quoteForItem(item, prices);
   const listed = exactQuote(quote);
+  const shown = listed ? displayQuoteAmount(listed, display.currency, display.rates) : null;
   const currency = isInventoryCurrency(item);
   const skipPrice = currency || !item.identified;
   const junk = listed?.chaos != null && threshold > 0 && listed.chaos < threshold;
@@ -349,8 +358,8 @@ function InventoryItem({
       {!item.identified ? <span className="inv-tag">ID first</span> : null}
       {listed ? (
         <span className="inv-price">
-          <strong>{formatAmount(listed.amount)}</strong>
-          <small>{listed.currency}</small>
+          <strong>{formatAmount(shown?.amount ?? listed.amount)}</strong>
+          <small>{shown?.currency ?? listed.currency}</small>
         </span>
       ) : ignored && item.identified && !currency ? <span className="inv-tag">Ignored</span> : item.identified && !currency ? <span className="inv-tag">Unpriced</span> : null}
     </button>
@@ -360,11 +369,13 @@ function InventoryItem({
 function ItemList({
   items,
   prices,
+  display,
   selectedId,
   onSelect,
 }: {
   items: ItemSnapshot[];
   prices: AppState["prices"];
+  display: PriceDisplay;
   selectedId: string | null;
   onSelect: (item: ItemSnapshot) => void;
 }) {
@@ -391,7 +402,7 @@ function ItemList({
                 onClick={() => onSelect(item)}
               >
                 <span className="history-name"><ItemThumb item={item} />{itemLabel(item)}</span>
-                <span className={exactQuote(quote) ? "inv-list-price" : "muted"}>{listPrice(item, quote)}</span>
+                <span className={exactQuote(quote) ? "inv-list-price" : "muted"}>{listPrice(item, quote, display)}</span>
               </button>
             </li>
           );
@@ -406,12 +417,13 @@ function listGroup(item: ItemSnapshot, prices: AppState["prices"]): number {
   return exactQuote(quoteForItem(item, prices)) ? 0 : 1;
 }
 
-function listPrice(item: ItemSnapshot, quote: PriceQuote | undefined): string {
+function listPrice(item: ItemSnapshot, quote: PriceQuote | undefined, display: PriceDisplay): string {
   if (isInventoryCurrency(item)) return item.stackSize > 1 ? `×${item.stackSize}` : "";
   if (!item.identified) return "ID first";
   const listed = exactQuote(quote);
   if (!listed) return "Unpriced";
-  return `${formatAmount(listed.amount)} ${listed.currency}`;
+  const shown = displayQuoteAmount(listed, display.currency, display.rates);
+  return `${formatAmount(shown.amount)} ${shown.currency}`;
 }
 
 function PriceChecks({ state }: { state: AppState }) {
@@ -445,7 +457,10 @@ function jobOutcome(state: AppState, job: AppState["queue"][number]): string {
   if (!item) return "";
   const quote = quoteForItem(item, state.prices);
   if (!quote) return "";
-  return ` · ${priceText(item, quote)}`;
+  return ` · ${priceText(item, quote, false, {
+    currency: state.settings.priceCurrency ?? "divine",
+    rates: state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null },
+  })}`;
 }
 
 function jobLabel(status: AppState["queue"][number]["status"]): string {

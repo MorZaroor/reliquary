@@ -71,6 +71,7 @@ export class VaultFiles {
       ...parsed,
       hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...parsed.hotkeys },
       inventoryIgnoredCells: Array.isArray(parsed.inventoryIgnoredCells) ? parsed.inventoryIgnoredCells.filter((cell) => typeof cell === "string") : [],
+      priceCurrency: parsed.priceCurrency === "exalted" || parsed.priceCurrency === "chaos" ? parsed.priceCurrency : "divine",
     };
   }
 

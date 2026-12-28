@@ -26,6 +26,7 @@ h1, h2 { font-family: Palatino, "Iowan Old Style", Georgia, serif; font-weight: 
 h1 { font-size: 1.7rem; }
 header label, .settings label, .detail label { display: flex; flex-direction: column; gap: 0.25rem; color: #cbbba4; font-size: 0.82rem; }
 header select { min-width: 12rem; }
+.price-currency-field select { min-width: 9.5rem; }
 .league-field .league-row { display: flex; align-items: center; gap: 0.35rem; }
 .icon-button {
   display: inline-flex;

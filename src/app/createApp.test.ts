@@ -228,6 +228,30 @@ test("economy snapshots price currency tab items without a trade search", async 
   assert.equal(app.getState().queue.some((job) => job.instanceId === orb.instanceId && job.status === "waiting"), false);
 });
 
+test("league Currency rates are loaded for divine price display", async () => {
+  const app = createReliquaryApp({
+    reader: new FixtureSource(() => "Standard"),
+    pricer: fixturePricer(),
+    persist: memoryPersist(),
+    settings: settings({ scanMode: "manual" }),
+    marketSnapshots: async () => [{
+      league: "Standard",
+      category: "Currency",
+      fetchedAt: "2026-12-20T00:00:00.000Z",
+      kind: "exchange",
+      currencies: {},
+      items: [],
+      rates: { exalted: 353.9, chaos: 19.81 },
+    }],
+  });
+  await app.fixtureSetOpen(true);
+  await app.scanNow();
+  assert.deepEqual(app.getState().currencyRates, { exaltedPerDivine: 353.9, chaosPerDivine: 19.81 });
+  await app.updateSettings({ priceCurrency: "exalted" });
+  assert.equal(app.getState().settings.priceCurrency, "exalted");
+  assert.deepEqual(app.getState().currencyRates, { exaltedPerDivine: 353.9, chaosPerDivine: 19.81 });
+});
+
 test("a stash list refresh keeps fragment pages that were already read", () => {
   const indexTabs = Array.from({ length: 8 }, (_, index) => tab({ id: `tab-${index}`, name: index === 5 ? "Frags/Tablets" : `Tab ${index}`, kind: index === 5 ? "special" : "premium" }));
   const page = tab({ id: "tab-14", name: "Fragments", path: ["Frags/Tablets", "Fragments"], cols: 18, rows: 6, kind: "page" });

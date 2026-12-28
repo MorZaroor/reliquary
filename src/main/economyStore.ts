@@ -6,6 +6,7 @@ import {
   economyKind,
   economyLabel,
   parseEconomy,
+  withSavedCurrencyRates,
   type EconomyCategory,
   type EconomyRefreshProgress,
   type EconomyRefreshStep,
@@ -140,7 +141,10 @@ export async function readSavedEconomy(root: string, league: string, category: s
     const raw = await readFile(snapshotFile(root, league, category), "utf8");
     const snapshot = JSON.parse(raw) as EconomySnapshot;
     if (!snapshot || !Array.isArray(snapshot.items) || snapshot.league !== league.trim() || snapshot.category !== categoryId(category)) return null;
-    return snapshot;
+    if (snapshot.category !== "Currency") return snapshot;
+    const filled = withSavedCurrencyRates(snapshot);
+    if (filled !== snapshot) await writeFile(snapshotFile(root, league, category), JSON.stringify(filled));
+    return filled;
   } catch {
     return null;
   }

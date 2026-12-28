@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -21,6 +21,34 @@ test("refresh saves a category and the next open reads it back", async () => {
   const raw = await readFile(path.join(root, "economy", "forbidden-rites", "Ritual.json"), "utf8");
   assert.equal(JSON.parse(raw).category, "Ritual");
   assert.equal(await readSavedEconomy(root, "Standard", "Ritual"), null);
+});
+
+test("reading an older Currency snapshot saves the missing exalted rate", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "reliquary-economy-"));
+  const dir = path.join(root, "economy", "conquerors-of-wraeclast");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "Currency.json"), JSON.stringify({
+    league: "Conquerors of Wraeclast",
+    category: "Currency",
+    fetchedAt: "2026-12-20T00:00:00.000Z",
+    currencies: {},
+    items: [{
+      id: "exalted",
+      name: "Exalted Orb",
+      icon: null,
+      divine: 0.002826,
+      chaos: 0.056,
+      volume: 1,
+      change: null,
+      trend: [],
+      pair: null,
+      pairRate: null,
+    }],
+  }));
+  const loaded = await readSavedEconomy(root, "Conquerors of Wraeclast", "Currency");
+  assert.ok(loaded?.rates?.exalted);
+  const raw = JSON.parse(await readFile(path.join(dir, "Currency.json"), "utf8")) as { rates?: { exalted?: number } };
+  assert.equal(raw.rates?.exalted, loaded?.rates?.exalted);
 });
 
 test("a full refresh asks for one category at a time and waits between them", async () => {
