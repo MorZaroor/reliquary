@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { placeSpecialItems, specialSlotKey } from "../core/currencySlots";
 import type { ItemSnapshot, PriceQuote, StashTab } from "../core/types";
-import { StashCell } from "./itemCard";
+import { StashCell, type PriceDisplay } from "./itemCard";
 import { fitScale, useStageBox } from "./stageBox";
 
 type Slot = { x: number; y: number; name: string };
@@ -163,6 +163,7 @@ export function SpecialBoard({
   selected,
   onSelect,
   onHover,
+  display,
 }: {
   tab: StashTab;
   items: ItemSnapshot[];
@@ -170,6 +171,7 @@ export function SpecialBoard({
   selected: string[];
   onSelect: (id: string, event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }, order: string[]) => void;
   onHover: (item: ItemSnapshot | null, x?: number, y?: number) => void;
+  display?: PriceDisplay;
 }) {
   const layout = specialLayoutFor(tab) ?? "currency";
   const slots = slotsFor(layout);
@@ -208,6 +210,7 @@ export function SpecialBoard({
                 prices={prices}
                 selected={selected.includes(item.instanceId)}
                 compact={size < 48}
+                display={display}
                 style={{ left: slot.x * scale, top: slot.y * scale, width: size - 2, height: size - 2 }}
                 onClick={(event) => onSelect(item.instanceId, event, order)}
                 onHover={(x, y) => onHover(item, x, y)}
@@ -224,6 +227,7 @@ export function SpecialBoard({
                 prices={prices}
                 selected={selected.includes(item.instanceId)}
                 compact={size < 48}
+                display={display}
                 style={{ width: size - 2, height: size - 2 }}
                 onClick={(event) => onSelect(item.instanceId, event, order)}
                 onHover={(x, y) => onHover(item, x, y)}

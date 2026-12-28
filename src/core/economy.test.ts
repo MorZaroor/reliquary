@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ECONOMY_CATEGORIES, economyCategory, economyIcon, economyRefreshAllLabel, economyValue, formatEconomyAmount, parseEconomy } from "./economy.js";
+import { ECONOMY_CATEGORIES, economyCategory, economyIcon, economyRefreshAllLabel, economyValue, formatEconomyAmount, leagueCurrencyRates, parseEconomy, withSavedCurrencyRates } from "./economy.js";
 
 test("an exchange overview becomes searchable prices", () => {
   const snapshot = parseEconomy("Forbidden Rites", "Currency", {
@@ -108,4 +108,57 @@ test("refresh all progress names the current category and count", () => {
     total: 24,
     snapshot: null,
   }), "Fragments 2/24");
+});
+
+test("a Currency overview saves the exalted and chaos rates", () => {
+  const snapshot = parseEconomy("Conquerors of Wraeclast", "Currency", {
+    core: { primary: "divine", rates: { exalted: 353.9, chaos: 19.81 } },
+    items: [
+      { id: "exalted", name: "Exalted Orb" },
+      { id: "chaos", name: "Chaos Orb" },
+    ],
+    lines: [
+      { id: "exalted", primaryValue: 0.002826 },
+      { id: "chaos", primaryValue: 0.05048 },
+    ],
+  }, "2026-12-28T00:00:00.000Z");
+  assert.equal(snapshot.rates?.exalted, 353.9);
+  assert.equal(snapshot.rates?.chaos, 19.81);
+  assert.equal(snapshot.items[0]?.divine, 0.002826);
+});
+
+test("an older Currency snapshot fills a missing exalted rate from the Exalted Orb listing", () => {
+  const filled = withSavedCurrencyRates({
+    league: "Conquerors of Wraeclast",
+    category: "Currency",
+    fetchedAt: "2026-12-20T00:00:00.000Z",
+    currencies: {},
+    items: [{
+      id: "exalted",
+      name: "Exalted Orb",
+      icon: null,
+      divine: 0.002826,
+      chaos: 0.056,
+      volume: 1,
+      change: null,
+      trend: [],
+      pair: null,
+      pairRate: null,
+    }],
+  });
+  assert.ok(filled.rates?.exalted);
+  assert.ok(Math.abs((filled.rates?.exalted ?? 0) - 1 / 0.002826) < 1e-9);
+  assert.equal(leagueCurrencyRates([filled]).exaltedPerDivine, filled.rates?.exalted);
+  const exaltedPrimary = withSavedCurrencyRates(parseEconomy("Standard", "Currency", {
+    core: { primary: "exalted", rates: { divine: 0.03607, chaos: 0.5 } },
+    items: [{ id: "exalted", name: "Exalted Orb" }],
+    lines: [{ id: "exalted", primaryValue: 1 }],
+  }, "2026-12-28T00:00:00.000Z"));
+  assert.equal(exaltedPrimary.rates?.exalted, null);
+  const other = withSavedCurrencyRates({
+    ...filled,
+    category: "Essences",
+    rates: undefined,
+  });
+  assert.equal(other.rates, undefined);
 });

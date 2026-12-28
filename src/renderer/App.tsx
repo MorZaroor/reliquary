@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
-import { comparePriceDesc, formatQuote, snapshotWorth, summarizeWorth, tabLabel } from "../core/format";
-import type { AppState, Hotkeys, ItemSnapshot, PriceQuote, Settings, StashTab, Strategy, VaultView } from "../core/types";
-import { displayName, ItemHover, ItemThumb, LineGroups, StashCell } from "./itemCard";
+import { comparePriceDesc, formatDisplayQuote, formatWorthTotal, snapshotWorth, summarizeWorth, tabLabel } from "../core/format";
+import type { AppState, Hotkeys, ItemSnapshot, PriceCurrency, PriceQuote, Settings, StashTab, Strategy, VaultView } from "../core/types";
+import { displayName, ItemHover, ItemThumb, LineGroups, StashCell, type PriceDisplay } from "./itemCard";
 import { guideById, guideTitleFromUrl, parseGuideUrl } from "../core/guides";
 import type { SavedGuide } from "../core/types";
 import { EconomyPage } from "./EconomyPage";
@@ -111,6 +111,10 @@ export function App() {
   const unpricedHere = tabItems.filter((item) => !itemOnCurrencyTab(item, tabs) && !state.prices[item.priceKey]).map((item) => item.instanceId);
   const unpricedAll = shownItems.filter((item) => !itemOnCurrencyTab(item, tabs) && !state.prices[item.priceKey]).map((item) => item.instanceId);
   const hoverQuote = hover ? state.prices[hover.item.priceKey] : undefined;
+  const priceDisplay: PriceDisplay = {
+    currency: state.settings.priceCurrency ?? "divine",
+    rates: state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null },
+  };
   const guides = state.settings.guides ?? [];
   const activeGuide = guideById(guides, state.settings.activeGuideId);
 
@@ -178,6 +182,17 @@ export function App() {
               </svg>
             </button>
           </span>
+        </label>
+        <label className="price-currency-field">
+          Prices
+          <select
+            value={priceDisplay.currency}
+            onChange={(event) => void api.updateSettings({ priceCurrency: event.target.value as PriceCurrency })}
+          >
+            <option value="divine">Divine Orbs</option>
+            <option value="exalted">Exalted Orbs</option>
+            <option value="chaos">Chaos Orbs</option>
+          </select>
         </label>
         <Status state={state} />
         <button className="primary" onClick={() => void api.scanNow()} disabled={state.scanning}>
@@ -269,8 +284,8 @@ export function App() {
       ) : (
         <div className="workspace">
           <aside>
-            <Worth title="Whole stash" summary={whole} />
-            <Worth title={activeTab ? tabLabel(activeTab.path, activeTab.name) : "Tab"} summary={tabWorth} />
+            <Worth title="Whole stash" summary={whole} display={priceDisplay} />
+            <Worth title={activeTab ? tabLabel(activeTab.path, activeTab.name) : "Tab"} summary={tabWorth} display={priceDisplay} />
             <nav>
               {navTabs.map((tab) => (
                 <button
@@ -335,7 +350,7 @@ export function App() {
             </div>
             <div className="board-stage">
               {state.settings.view === "grid" && activeTab && specialLayoutFor(activeTab) ? (
-                <SpecialBoard tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+                <SpecialBoard tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} display={priceDisplay} />
               ) : fragmentFolder && state.settings.view === "grid" ? (
                 <FragmentBoard pages={bossPages} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
               ) : fragmentFolder && items.length === 0 ? (
@@ -343,7 +358,7 @@ export function App() {
               ) : activeTab && (activeTab.kind === "folder" || activeTab.scanned === false) ? (
                 <Unscanned tab={activeTab} scanning={state.scanning} />
               ) : state.settings.view === "grid" && activeTab ? (
-                <Grid tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
+                <Grid tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} display={priceDisplay} />
               ) : (
                 <Table items={items} state={state} onSelect={pick} onHover={showHover} />
               )}
@@ -355,7 +370,7 @@ export function App() {
           </aside>
         </div>
       )}
-      {hover && <ItemHover item={hover.item} x={hover.x} y={hover.y} price={hoverQuote ? formatQuote(hoverQuote) : null} />}
+      {hover && <ItemHover item={hover.item} x={hover.x} y={hover.y} price={hoverQuote ? formatDisplayQuote(hoverQuote, priceDisplay.currency, priceDisplay.rates) : null} />}
       <footer>
         {state.toasts.map((toast) => (
           <button key={toast.id} className="toast" onClick={() => void api.dismissToast(toast.id)}>
@@ -400,11 +415,11 @@ function Unscanned({ tab, scanning }: { tab: StashTab; scanning: boolean }) {
   );
 }
 
-function Worth({ title, summary }: { title: string; summary: ReturnType<typeof snapshotWorth> }) {
+function Worth({ title, summary, display }: { title: string; summary: ReturnType<typeof snapshotWorth>; display: PriceDisplay }) {
   return (
     <div className="worth">
       <h2>{title}</h2>
-      <strong>{summary.priced ? `≈ ${summary.divine.toFixed(2)} divine` : "No prices yet"}</strong>
+      <strong>{summary.priced ? formatWorthTotal(summary.divine, display.currency, display.rates) : "No prices yet"}</strong>
       <span>{summary.priced} priced · {summary.unpriced} unpriced · {summary.stale} stale{summary.complete ? "" : " · partial"}</span>
     </div>
   );
@@ -417,6 +432,7 @@ function Grid({
   selected,
   onSelect,
   onHover,
+  display,
 }: {
   tab: StashTab;
   items: ItemSnapshot[];
@@ -424,6 +440,7 @@ function Grid({
   selected: string[];
   onSelect: ItemSelect;
   onHover: (item: ItemSnapshot | null, x?: number, y?: number) => void;
+  display: PriceDisplay;
 }) {
   const { ref, box } = useStageBox();
   const cols = Math.max(1, tab.cols);
@@ -443,6 +460,7 @@ function Grid({
             prices={prices}
             selected={selected.includes(item.instanceId)}
             compact={size < 48}
+            display={display}
             style={{ left: item.x * size, top: item.y * size, width: item.w * size - 4, height: item.h * size - 4 }}
             onClick={(event) => onSelect(item.instanceId, event, order)}
             onHover={(x, y) => onHover(item, x, y)}
@@ -481,7 +499,7 @@ function Table({ items, state, onSelect, onHover }: { items: ItemSnapshot[]; sta
               <td className={`rarity-${item.rarity.toLowerCase()}`}>{item.rarity}</td>
               <td>{item.ilvl || "—"}</td>
               <td>{item.lines.length}</td>
-              <td>{quote ? formatQuote(quote) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "—" : "Unpriced"}</td>
+              <td>{quote ? formatDisplayQuote(quote, state.settings.priceCurrency ?? "divine", state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null }) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "—" : "Unpriced"}</td>
               <td>
                 {item.tradeUrl && (
                   <button
@@ -510,7 +528,7 @@ function Detail({ item, state, strategy, setStrategy }: { item: ItemSnapshot; st
       <h2><ItemThumb item={item} />{displayName(item)}</h2>
       <p className="muted">{displayName(item) === item.baseType || item.baseType === "Generic Augment" ? displayName(item) : item.baseType} · {tabLabel(item.tabPath, item.tabName)} · ilvl {item.ilvl || "—"}{item.corrupted ? " · corrupted" : ""}</p>
       <LineGroups item={item} />
-      <p className="price">{quote ? formatQuote(quote) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "Currency tab" : "Not priced"}</p>
+      <p className="price">{quote ? formatDisplayQuote(quote, state.settings.priceCurrency ?? "divine", state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null }) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "Currency tab" : "Not priced"}</p>
       {(item.tradeUrl ?? quote?.tradeUrl) && (
         <button onClick={() => void api.openExternal((item.tradeUrl ?? quote?.tradeUrl)!)}>Open trade search</button>
       )}

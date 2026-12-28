@@ -16,7 +16,7 @@ import type {
 import { capHistory, diffInventory, isInventoryCurrency, quoteForItem, shouldAutoPriceInventoryItem } from "../core/inventory.js";
 import { buildMarketBook, cachedUniqueQuote, isUniqueItem, itemOnCurrencyTab, marketQuoteFor, uniqueCacheKey, uniqueCacheStale } from "../core/market.js";
 import { cachedTrialQuote, isSharedTrialItem, trialCacheKey } from "../core/trials.js";
-import type { EconomySnapshot } from "../core/economy.js";
+import { leagueCurrencyRates, withSavedCurrencyRates, type EconomySnapshot } from "../core/economy.js";
 import { withPriceKey } from "../core/fingerprint.js";
 import { DEFAULT_INVENTORY_STATE, DEFAULT_SETTINGS } from "../core/types.js";
 import { remapItemsToTabs, tabKey, unusedTabId } from "../core/vaultFilter.js";
@@ -167,7 +167,12 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
   const activeReader = () => (state.sample ? sampleReader : options.reader);
 
   const state: AppState = {
-    settings: structuredClone(options.settings ?? DEFAULT_SETTINGS),
+    settings: {
+      ...structuredClone(DEFAULT_SETTINGS),
+      ...structuredClone(options.settings ?? DEFAULT_SETTINGS),
+      hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...(options.settings?.hotkeys ?? {}) },
+      priceCurrency: options.settings?.priceCurrency === "exalted" || options.settings?.priceCurrency === "chaos" ? options.settings.priceCurrency : "divine",
+    },
     mode: options.reader.mode,
     sample: false,
     stashOpen: false,
@@ -185,6 +190,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     toasts: [],
     leagues: [options.settings?.league ?? DEFAULT_SETTINGS.league],
     inventory: structuredClone(DEFAULT_INVENTORY_STATE),
+    currencyRates: { exaltedPerDivine: null, chaosPerDivine: null },
   };
 
   function emit(): void {
@@ -241,12 +247,16 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
   async function loadMarket(): Promise<void> {
     if (!options.marketSnapshots) {
       marketBook = buildMarketBook([]);
+      state.currencyRates = { exaltedPerDivine: null, chaosPerDivine: null };
       return;
     }
     try {
-      marketBook = buildMarketBook(await options.marketSnapshots(state.settings.league));
+      const snapshots = (await options.marketSnapshots(state.settings.league)).map(withSavedCurrencyRates);
+      marketBook = buildMarketBook(snapshots);
+      state.currencyRates = leagueCurrencyRates(snapshots);
     } catch {
       marketBook = buildMarketBook([]);
+      state.currencyRates = { exaltedPerDivine: null, chaosPerDivine: null };
     }
   }
 
@@ -707,6 +717,9 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
         ...state.settings,
         ...patch,
         hotkeys: { ...state.settings.hotkeys, ...patch.hotkeys },
+        priceCurrency: patch.priceCurrency === "exalted" || patch.priceCurrency === "chaos" || patch.priceCurrency === "divine"
+          ? patch.priceCurrency
+          : (state.settings.priceCurrency ?? "divine"),
       };
       limiter.configure(state.settings.rateMode, state.settings.customDelayMs);
       if (!state.leagues.includes(state.settings.league)) {

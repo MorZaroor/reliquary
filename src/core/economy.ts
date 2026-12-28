@@ -101,6 +101,13 @@ export interface EconomyListing {
   category?: string;
 }
 
+export interface EconomyRates {
+  /** How many exalted orbs one divine orb buys. */
+  exalted: number | null;
+  /** How many chaos orbs one divine orb buys. */
+  chaos: number | null;
+}
+
 export interface EconomySnapshot {
   league: string;
   category: EconomyCategoryId;
@@ -109,6 +116,8 @@ export interface EconomySnapshot {
   /** Icons and names for divine, chaos, and the other currencies a value can be quoted in. */
   currencies: Record<string, EconomyCoin>;
   items: EconomyListing[];
+  /** Divine-primary conversion rates from this overview, when poe.ninja published them. */
+  rates?: EconomyRates;
 }
 
 /** One side pays, the other side receives. This is the trade poe.ninja shows in the Value column. */
@@ -222,7 +231,13 @@ export function parseEconomy(league: string, category: string, payload: unknown,
   const body = record(payload) ?? {};
   const core = record(body.core) ?? {};
   const rates = record(core.rates) ?? {};
+  const primary = typeof core.primary === "string" && core.primary ? core.primary.toLowerCase() : "divine";
   const chaosPerDivine = finite(rates.chaos);
+  const exaltedPerDivine = primary === "divine" ? finite(rates.exalted) : null;
+  const savedRates: EconomyRates = {
+    exalted: exaltedPerDivine,
+    chaos: primary === "divine" ? chaosPerDivine : null,
+  };
   const names = new Map<string, EconomyCoin>();
   const takeItems = (rows: unknown) => {
     if (!Array.isArray(rows)) return;
@@ -268,5 +283,30 @@ export function parseEconomy(league: string, category: string, payload: unknown,
       });
     }
   }
-  return { league, category, fetchedAt, kind: stashLike ? "stash" : "exchange", currencies, items };
+  return { league, category, fetchedAt, kind: stashLike ? "stash" : "exchange", currencies, items, rates: savedRates };
+}
+
+function listingRate(snapshot: EconomySnapshot, id: string, name: string): number | null {
+  const listing = snapshot.items.find((item) => item.id === id || item.name.trim().toLowerCase() === name);
+  // primaryValue is stored as divine only when that orb is cheaper than one divine.
+  if (!listing || !(listing.divine > 0) || listing.divine >= 1) return null;
+  return 1 / listing.divine;
+}
+
+/** Fill missing Currency conversion rates from the saved Currency listings, without changing item prices. */
+export function withSavedCurrencyRates(snapshot: EconomySnapshot): EconomySnapshot {
+  if (snapshot.category !== "Currency") return snapshot;
+  const exalted = snapshot.rates?.exalted ?? listingRate(snapshot, "exalted", "exalted orb");
+  const chaos = snapshot.rates?.chaos ?? listingRate(snapshot, "chaos", "chaos orb");
+  if (snapshot.rates?.exalted === exalted && snapshot.rates?.chaos === chaos) return snapshot;
+  return { ...snapshot, rates: { exalted, chaos } };
+}
+
+export function leagueCurrencyRates(snapshots: EconomySnapshot[]): { exaltedPerDivine: number | null; chaosPerDivine: number | null } {
+  const currency = snapshots.find((snapshot) => snapshot.category === "Currency");
+  const filled = currency ? withSavedCurrencyRates(currency) : null;
+  return {
+    exaltedPerDivine: filled?.rates?.exalted ?? null,
+    chaosPerDivine: filled?.rates?.chaos ?? null,
+  };
 }

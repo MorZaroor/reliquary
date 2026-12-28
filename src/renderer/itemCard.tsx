@@ -1,8 +1,13 @@
 import { useState } from "react";
-import { formatAmount } from "../core/format";
+import { displayQuoteAmount, formatAmount, type CurrencyDisplayRates } from "../core/format";
 import { isInventoryCurrency, quoteForItem } from "../core/inventory";
 import { isCurrencyTabName } from "../core/market";
-import type { ItemLine, ItemSnapshot, LineGroup, PriceQuote } from "../core/types";
+import type { ItemLine, ItemSnapshot, LineGroup, PriceCurrency, PriceQuote } from "../core/types";
+
+export interface PriceDisplay {
+  currency: PriceCurrency;
+  rates: CurrencyDisplayRates;
+}
 import { itemArt } from "./itemIcons";
 
 function irradiatedValue(item: ItemSnapshot): number | null {
@@ -110,18 +115,23 @@ export function ItemMark({ item }: { item: ItemSnapshot }) {
   );
 }
 
-export function itemPriceFace(item: ItemSnapshot, prices: Record<string, PriceQuote>): { kind: "price"; amount: string; currency: string } | { kind: "tag"; text: string } | null {
+export function itemPriceFace(
+  item: ItemSnapshot,
+  prices: Record<string, PriceQuote>,
+  display?: PriceDisplay,
+): { kind: "price"; amount: string; currency: string } | { kind: "tag"; text: string } | null {
   const quote = quoteForItem(item, prices);
   if (quote && quote.linesSkipped.length === 0) {
-    return { kind: "price", amount: formatAmount(quote.amount), currency: quote.currency };
+    const shown = display ? displayQuoteAmount(quote, display.currency, display.rates) : { amount: quote.amount, currency: quote.currency };
+    return { kind: "price", amount: formatAmount(shown.amount), currency: shown.currency };
   }
   if (isInventoryCurrency(item) || isCurrencyTabName(item.tabName)) return null;
   if (!item.identified) return { kind: "tag", text: "ID first" };
   return { kind: "tag", text: "Unpriced" };
 }
 
-export function ItemPriceBadge({ item, prices }: { item: ItemSnapshot; prices: Record<string, PriceQuote> }) {
-  const face = itemPriceFace(item, prices);
+export function ItemPriceBadge({ item, prices, display }: { item: ItemSnapshot; prices: Record<string, PriceQuote>; display?: PriceDisplay }) {
+  const face = itemPriceFace(item, prices, display);
   if (!face) return null;
   if (face.kind === "price") {
     return (
@@ -142,6 +152,7 @@ export function StashCell({
   style,
   onClick,
   onHover,
+  display,
 }: {
   item: ItemSnapshot;
   prices: Record<string, PriceQuote>;
@@ -150,8 +161,9 @@ export function StashCell({
   style: { left?: number; top?: number; width: number; height: number };
   onClick: (event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void;
   onHover: (x: number, y: number) => void;
+  display?: PriceDisplay;
 }) {
-  const face = itemPriceFace(item, prices);
+  const face = itemPriceFace(item, prices, display);
   const priced = Boolean(quoteForItem(item, prices));
   const skipUnpriced = isInventoryCurrency(item) || isCurrencyTabName(item.tabName);
   return (
@@ -165,7 +177,7 @@ export function StashCell({
       onMouseMove={(event) => onHover(event.clientX, event.clientY)}
     >
       <ItemMark item={item} />
-      <ItemPriceBadge item={item} prices={prices} />
+      <ItemPriceBadge item={item} prices={prices} display={display} />
     </button>
   );
 }

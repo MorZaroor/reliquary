@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { diffSnapshots } from "./diff.js";
 import { buildFixture } from "./fixture.js";
-import { comparePriceDesc, formatAmount, formatQuote } from "./format.js";
+import { comparePriceDesc, displayQuoteAmount, formatAmount, formatDisplayQuote, formatQuote, formatWorthTotal } from "./format.js";
+import { exportCsv } from "./export.js";
+import { itemPriceFace } from "../renderer/itemCard.js";
+import type { ItemSnapshot } from "./types.js";
 import { parseRateHeader, parseRateRules, nextDelayMs } from "./rateLimit.js";
 import { resolveStrategy } from "./strategy.js";
 import type { PriceQuote } from "./types.js";
@@ -72,4 +75,57 @@ test("quote shows the listing currency and the other equivalents", () => {
   assert.ok(comparePriceDesc(chaos, divine) < 0);
   assert.ok(comparePriceDesc(undefined, chaos) > 0);
   assert.equal(comparePriceDesc(undefined, undefined), 0);
+});
+
+test("a small divine price displays as a readable exalted or chaos amount", () => {
+  const quote: PriceQuote = {
+    priceKey: "aug",
+    source: "ninja",
+    strategy: "ninja",
+    amount: 0.0004,
+    currency: "divine",
+    unitAmount: 0.0004,
+    divine: 0.0004,
+    exalted: null,
+    chaos: 0.0079,
+    confidence: "high",
+    listingCount: 1,
+    linesUsed: [],
+    linesSkipped: [],
+    pricedAt: "2026-12-20T00:00:00.000Z",
+  };
+  const rates = { exaltedPerDivine: 353.9, chaosPerDivine: 19.81 };
+  assert.equal(formatAmount(quote.amount), "0.0004");
+  assert.equal(formatDisplayQuote(quote, "exalted", rates), "0.14 exalted");
+  assert.equal(formatDisplayQuote(quote, "chaos", rates), "0.0079 chaos");
+  assert.equal(formatDisplayQuote(quote, "divine", rates), "0.0004 divine (≈ 0.0079 chaos)");
+  assert.deepEqual(displayQuoteAmount(quote, "exalted", rates), { amount: 0.0004 * 353.9, currency: "exalted" });
+  assert.equal(formatWorthTotal(0.0004, "exalted", rates), "≈ 0.14 exalted");
+  const trade: PriceQuote = { ...quote, amount: 3, currency: "exalted", divine: 0.4, exalted: 3, chaos: 48 };
+  assert.equal(formatDisplayQuote(trade, "chaos", rates), formatQuote(trade));
+  const item: ItemSnapshot = {
+    instanceId: "1",
+    priceKey: "aug",
+    tabId: "dump",
+    tabName: "Dump",
+    tabPath: [],
+    x: 0,
+    y: 0,
+    w: 1,
+    h: 1,
+    name: "Orb of Augmentation",
+    baseType: "Orb of Augmentation",
+    rarity: "Currency",
+    itemClass: "StackableCurrency",
+    ilvl: 0,
+    stackSize: 1,
+    identified: true,
+    corrupted: false,
+    implicits: [],
+    lines: [],
+    icon: "currency",
+  };
+  assert.deepEqual(itemPriceFace(item, { aug: quote }), { kind: "price", amount: "0.0004", currency: "divine" });
+  assert.deepEqual(itemPriceFace(item, { aug: quote }, { currency: "exalted", rates }), { kind: "price", amount: "0.14", currency: "exalted" });
+  assert.match(exportCsv({ id: "s", league: "Standard", capturedAt: quote.pricedAt, tabs: [], items: [item] }, { aug: quote }), /0.0004 divine/);
 });
