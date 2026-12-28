@@ -447,3 +447,55 @@ test("inventory Djinn Baryas reuse a vault trial price", async () => {
   assert.ok(bag);
   assert.equal(app.getState().prices[bag.priceKey]?.amount, 7);
 });
+
+test("retained fragment pages do not reuse stash tab ids after the list grows", () => {
+  const firstIndex = Array.from({ length: 8 }, (_, index) => tab({
+    id: `tab-${index}`,
+    name: index === 5 ? "Frags/Tablets" : index === 3 ? "Uniques" : index === 4 ? "Gems" : `Tab ${index}`,
+    kind: index === 5 ? "special" : "premium",
+  }));
+  const pages = [
+    tab({ id: "tab-8", name: "Fragments", path: ["Frags/Tablets", "Fragments"], cols: 18, rows: 6, kind: "page" }),
+    tab({ id: "tab-9", name: "Irradiated", path: ["Frags/Tablets", "Tablets"], kind: "page" }),
+  ];
+  const previous: StashSnapshot = {
+    id: "scan-1",
+    league: "Standard",
+    capturedAt: "2026-12-21T16:24:18.291Z",
+    tabs: [...firstIndex, ...pages],
+    items: [
+      { ...item("tab-8", "Fragments", ["Frags/Tablets", "Fragments"]), instanceId: "frag-1" },
+      { ...item("tab-9", "Irradiated", ["Frags/Tablets", "Tablets"]), instanceId: "tablet-1", name: "Irradiated Tablet", baseType: "Irradiated Tablet", itemClass: "Tablet", icon: "tablet" },
+    ],
+  };
+  const grown = Array.from({ length: 14 }, (_, index) => tab({
+    id: `tab-${index}`,
+    name: index === 5 ? "Frags/Tablets" : index === 3 ? "Uniques" : index === 4 || index === 13 ? "Gems" : index === 8 ? "Accessories" : index === 9 ? "Essences&Currency" : `Tab ${index}`,
+    kind: index === 5 ? "special" : "premium",
+    scanned: index === 3 || index === 4 || index === 8 || index === 9,
+  }));
+  const incoming: StashSnapshot = {
+    id: "scan-2",
+    league: "Standard",
+    capturedAt: "2026-12-22T16:24:18.291Z",
+    tabs: grown,
+    items: [
+      { ...item("tab-3", "Uniques", []), instanceId: "unique-1", name: "Headhunter", baseType: "Leather Belt", rarity: "Unique", icon: "unique" },
+      { ...item("tab-4", "Gems", []), instanceId: "gem-1", name: "Spark", baseType: "Spark", itemClass: "Gem", icon: "gem" },
+      { ...item("tab-8", "Accessories", []), instanceId: "ring-1", name: "Gold Ring", baseType: "Gold Ring" },
+      { ...item("tab-9", "Essences&Currency", []), instanceId: "essence-1", name: "Essence of Greed", baseType: "Essence of Greed" },
+    ],
+  };
+  const merged = mergeSnapshots(previous, incoming);
+  const ids = merged.tabs.map((entry) => entry.id);
+  assert.equal(new Set(ids).size, ids.length);
+  const fragmentPages = merged.tabs.filter((entry) => entry.kind === "page" && entry.path[0] === "Frags/Tablets");
+  const fragmentIds = new Set(fragmentPages.map((entry) => entry.id));
+  assert.equal(fragmentIds.has("tab-8"), false);
+  assert.equal(fragmentIds.has("tab-9"), false);
+  assert.equal(merged.items.find((entry) => entry.instanceId === "frag-1")?.tabId, fragmentPages.find((entry) => entry.name === "Fragments")?.id);
+  assert.equal(merged.items.find((entry) => entry.instanceId === "gem-1")?.tabId, "tab-4");
+  assert.equal(merged.items.find((entry) => entry.instanceId === "unique-1")?.tabId, "tab-3");
+  const leaked = merged.items.filter((entry) => fragmentIds.has(entry.tabId) && entry.tabPath[0] !== "Frags/Tablets");
+  assert.deepEqual(leaked, []);
+});

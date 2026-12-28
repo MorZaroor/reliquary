@@ -10,6 +10,7 @@ import { GuidePage } from "./GuidePage";
 import { InventoryPage } from "./InventoryPage";
 import { LivePage } from "./LivePage";
 import { itemOnCurrencyTab } from "../core/market";
+import { fragmentFolderPages, isFragmentFolderName, itemBelongsToFragmentFolder } from "../core/vaultFilter";
 import { FragmentBoard } from "./fragmentBoard";
 import { SpecialBoard, specialLayoutFor } from "./specialBoard";
 import { fitCell, useStageBox } from "./stageBox";
@@ -93,13 +94,18 @@ export function App() {
   const tabs = state.snapshot?.tabs ?? [];
   const navTabs = tabs.filter((tab) => tab.kind !== "page");
   const activeTab = navTabs.find((tab) => tab.id === tabId) ?? navTabs[0] ?? null;
-  const fragmentFolder = activeTab?.name === "Boss/Tablets" || activeTab?.name === "Frags/Tablets";
-  const bossPages = fragmentFolder ? tabs.filter((tab) => tab.kind === "page" && (tab.path[0] === "Boss/Tablets" || tab.path[0] === "Frags/Tablets")) : [];
+  const fragmentFolder = isFragmentFolderName(activeTab?.name);
+  const bossPages = fragmentFolderPages(tabs, activeTab);
   const shownItems = presentItems(state.snapshot?.items ?? [], tabs);
-  const items = filteredItems(shownItems, state, activeTab?.id ?? null, query, rarity, priced, minPrice, bossPages.map((tab) => tab.id));
+  const folderItems = fragmentFolder && activeTab
+    ? shownItems.filter((item) => itemBelongsToFragmentFolder(item, activeTab, bossPages))
+    : shownItems;
+  const items = filteredItems(folderItems, state, fragmentFolder ? null : activeTab?.id ?? null, query, rarity, priced, minPrice, fragmentFolder ? [] : bossPages.map((tab) => tab.id));
   const worthItems = (items: ItemSnapshot[]) => items.filter((item) => state.prices[item.priceKey] || !itemOnCurrencyTab(item, tabs));
   const whole = snapshotWorth(state.snapshot ? { ...state.snapshot, items: worthItems(shownItems) } : null, state.prices, Date.now(), state.settings.staleAfterHours);
-  const tabItems = shownItems.filter((item) => bossPages.length ? bossPages.some((tab) => tab.id === item.tabId) : !activeTab || item.tabId === activeTab.id);
+  const tabItems = fragmentFolder && activeTab
+    ? shownItems.filter((item) => itemBelongsToFragmentFolder(item, activeTab, bossPages))
+    : shownItems.filter((item) => !activeTab || item.tabId === activeTab.id);
   const tabWorth = summarizeWorth(worthItems(tabItems), state.prices, Date.now(), state.settings.staleAfterHours);
   const selected = shownItems.find((item) => item.instanceId === state.selectedIds.at(-1)) ?? null;
   const unpricedHere = tabItems.filter((item) => !itemOnCurrencyTab(item, tabs) && !state.prices[item.priceKey]).map((item) => item.instanceId);
