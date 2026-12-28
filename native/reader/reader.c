@@ -2022,35 +2022,6 @@ static int scan_maps(pid_t pid, int (*fn)(unsigned char *, unsigned long, size_t
     return stop;
 }
 
-static int scan_containing(pid_t pid, unsigned long needle, int (*fn)(unsigned char *, unsigned long, size_t, void *), void *ctx) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
-    FILE *maps = fopen(path, "r");
-    if (!maps) return 0;
-    char line[1024];
-    int stop = 0;
-    while (!stop && fgets(line, sizeof(line), maps)) {
-        unsigned long start_addr = 0;
-        unsigned long end_addr = 0;
-        char perms[8];
-        if (sscanf(line, "%lx-%lx %7s", &start_addr, &end_addr, perms) != 3) continue;
-        if (needle < start_addr || needle >= end_addr) continue;
-        unsigned long size = end_addr - start_addr;
-        if (size < 0x1000 || size > 0x40000000UL) break;
-        unsigned char *buf = malloc(1 << 20);
-        if (!buf) break;
-        for (unsigned long off = 0; off < size && !stop; off += (1 << 20) - 8) {
-            size_t want = (size_t)((size - off) > (1 << 20) ? (1 << 20) : (size - off));
-            if (!read_mem(pid, start_addr + off, buf, want)) continue;
-            stop = fn(buf, start_addr + off, want, ctx);
-        }
-        free(buf);
-        break;
-    }
-    fclose(maps);
-    return stop;
-}
-
 static int on_locator_chunk(unsigned char *buf, unsigned long base, size_t len, void *ctx) {
     LocatorScan *scan = ctx;
     for (int n = 0; n < scan->nlocs; n++) {
@@ -2122,17 +2093,20 @@ static int on_entry_chunk(unsigned char *buf, unsigned long base, size_t len, vo
 typedef struct {
     int parent;
     unsigned long addr;
+    unsigned long inv;
     char name[96];
 } FoundChild;
 
 typedef struct {
     pid_t pid;
-    unsigned long objects[64];
-    int owners[64];
-    int nobjects;
+    unsigned long image;
+    unsigned long marker;
+    unsigned long inv_vt;
+    LiveTab *parents;
+    int nparents;
     FoundChild children[64];
     int nchildren;
-} ChildHunt;
+} FolderChildScan;
 
 static int all_digits(const char *text) {
     if (!text || !text[0]) return 0;
@@ -2142,32 +2116,57 @@ static int all_digits(const char *text) {
     return 1;
 }
 
-static int on_child_chunk(unsigned char *buf, unsigned long base, size_t len, void *ctx) {
-    ChildHunt *hunt = ctx;
-    for (size_t i = 0; i + 8 <= len && hunt->nchildren < 64; i += 8) {
-        unsigned long value = 0;
-        memcpy(&value, buf + i, 8);
-        int owner = -1;
-        for (int o = 0; o < hunt->nobjects; o++) {
-            if (hunt->objects[o] == value) {
-                owner = hunt->owners[o];
-                break;
-            }
+static int in_image(unsigned long image, unsigned long value);
+
+/* Folder pages live on child inventories. Climbing the inventory parent reaches the folder tab. */
+static int folder_owner_of_inv(pid_t pid, unsigned long inv, LiveTab *parents, int nparents) {
+    unsigned long node = inv;
+    for (int depth = 0; depth < 16 && heap_ptr(node); depth++) {
+        for (int i = 0; i < nparents; i++) {
+            if (parents[i].inv == node) return i;
         }
-        if (owner < 0) continue;
-        unsigned long child = base + i - 0x38;
-        if (!heap_ptr(child)) continue;
+        unsigned long next = read_u64(pid, node + 0xB8);
+        if (!heap_ptr(next) || next == node) break;
+        node = next;
+    }
+    return -1;
+}
+
+static int on_folder_child_chunk(unsigned char *buf, unsigned long base, size_t len, void *ctx) {
+    FolderChildScan *scan = ctx;
+    if (len < 0x50) return 0;
+    for (size_t i = 0; i + 0x50 <= len && scan->nchildren < 64; i += 8) {
+        unsigned long marker = 0;
+        unsigned long name_len = 0;
+        memcpy(&marker, buf + i + SIDEBAR_MARKER_OFF, 8);
+        memcpy(&name_len, buf + i + 0x10, 8);
+        if (marker != scan->marker || name_len < 1 || name_len > 4) continue;
+        unsigned long record = base + i;
         char name[96];
-        if (!read_wstring(hunt->pid, child, name, sizeof(name))) continue;
+        if (!read_wstring(scan->pid, record, name, sizeof(name))) continue;
         if (!all_digits(name) || strlen(name) > 4) continue;
-        int seen = 0;
-        for (int c = 0; c < hunt->nchildren; c++) {
-            if (hunt->children[c].parent == owner && strcmp(hunt->children[c].name, name) == 0) seen = 1;
+        int known = 0;
+        for (int p = 0; p < scan->nparents; p++) {
+            if (scan->parents[p].record == record) known = 1;
         }
-        if (seen) continue;
-        FoundChild *out = &hunt->children[hunt->nchildren++];
+        for (int c = 0; c < scan->nchildren; c++) {
+            if (scan->children[c].addr == record) known = 1;
+        }
+        if (known) continue;
+        unsigned long inv = read_u64(scan->pid, record - 0x10);
+        if (!heap_ptr(inv) || read_u64(scan->pid, inv) != scan->inv_vt) continue;
+        if (!in_image(scan->image, scan->inv_vt)) continue;
+        int owner = folder_owner_of_inv(scan->pid, inv, scan->parents, scan->nparents);
+        if (owner < 0) continue;
+        int dup = 0;
+        for (int c = 0; c < scan->nchildren; c++) {
+            if (scan->children[c].parent == owner && strcmp(scan->children[c].name, name) == 0) dup = 1;
+        }
+        if (dup) continue;
+        FoundChild *out = &scan->children[scan->nchildren++];
         out->parent = owner;
-        out->addr = child;
+        out->addr = record;
+        out->inv = inv;
         snprintf(out->name, sizeof(out->name), "%s", name);
     }
     return 0;
@@ -2179,6 +2178,38 @@ static int cmp_child(const void *left, const void *right) {
     int diff = atoi(a->name) - atoi(b->name);
     if (diff) return diff;
     return strcmp(a->name, b->name);
+}
+
+/* Child tabs are stored in the folder's own order, linked by the next inventory slot. */
+static void order_folder_children(pid_t pid, FoundChild *kids, int count) {
+    if (count < 2) return;
+    FoundChild ordered[32];
+    int used[32];
+    int nordered = 0;
+    memset(used, 0, sizeof(used));
+    for (int start = 0; start < count; start++) {
+        int referenced = 0;
+        for (int other = 0; other < count; other++) {
+            if (other == start) continue;
+            if (read_u64(pid, kids[other].addr + SIDEBAR_INV_OFF) == kids[start].inv) referenced = 1;
+        }
+        if (referenced) continue;
+        int at = start;
+        while (at >= 0 && !used[at] && nordered < 32) {
+            used[at] = 1;
+            ordered[nordered++] = kids[at];
+            unsigned long next = read_u64(pid, kids[at].addr + SIDEBAR_INV_OFF);
+            at = -1;
+            for (int i = 0; i < count; i++) {
+                if (!used[i] && kids[i].inv == next) at = i;
+            }
+        }
+    }
+    for (int i = 0; i < count && nordered < 32; i++) {
+        if (!used[i]) ordered[nordered++] = kids[i];
+    }
+    if (nordered == count) memcpy(kids, ordered, (size_t)count * sizeof(kids[0]));
+    else qsort(kids, (size_t)count, sizeof(kids[0]), cmp_child);
 }
 
 static unsigned long majority_kind(LiveTab *tabs, int count, const int *include) {
@@ -2464,9 +2495,6 @@ static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, in
 
     int folderish[MAX_TABS];
     memset(folderish, 0, sizeof(folderish));
-    ChildHunt children_hunt;
-    memset(&children_hunt, 0, sizeof(children_hunt));
-    children_hunt.pid = pid;
     for (int i = 0; i < nparents; i++) {
         int owned = 0;
         for (int j = 0; j < nparents; j++) {
@@ -2474,15 +2502,29 @@ static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, in
         }
         if (owned || !heap_ptr(parents[i].link)) continue;
         folderish[i] = 1;
-        unsigned long parent = read_u64(pid, parents[i].link + 0xb8);
-        if (!heap_ptr(parent) || children_hunt.nobjects >= 64) continue;
-        children_hunt.objects[children_hunt.nobjects] = parent;
-        children_hunt.owners[children_hunt.nobjects] = i;
-        children_hunt.nobjects++;
     }
-    if (children_hunt.nobjects) scan_containing(pid, located.anchor, on_child_chunk, &children_hunt);
 
-    unsigned long folder_kind = majority_kind(parents, nparents, folderish);
+    FolderChildScan children_hunt;
+    memset(&children_hunt, 0, sizeof(children_hunt));
+    children_hunt.pid = pid;
+    children_hunt.image = image;
+    children_hunt.marker = read_u64(pid, parents[0].record + SIDEBAR_MARKER_OFF);
+    children_hunt.inv_vt = heap_ptr(parents[0].inv) ? read_u64(pid, parents[0].inv) : 0;
+    children_hunt.parents = parents;
+    children_hunt.nparents = nparents;
+    if (children_hunt.marker && children_hunt.inv_vt) {
+        scan_maps(pid, on_folder_child_chunk, &children_hunt);
+    }
+
+    int owns_child[MAX_TABS];
+    memset(owns_child, 0, sizeof(owns_child));
+    for (int c = 0; c < children_hunt.nchildren; c++) {
+        if (children_hunt.children[c].parent >= 0 && children_hunt.children[c].parent < nparents) {
+            owns_child[children_hunt.children[c].parent] = 1;
+        }
+    }
+    unsigned long folder_kind = majority_kind(parents, nparents, owns_child);
+    if (!folder_kind) folder_kind = majority_kind(parents, nparents, folderish);
     int premium_member[MAX_TABS];
     for (int i = 0; i < nparents; i++) premium_member[i] = !(folder_kind && parents[i].kind_ptr == folder_kind);
     unsigned long premium_kind = majority_kind(parents, nparents, premium_member);
@@ -2490,12 +2532,13 @@ static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, in
         const char *kind = "special";
         if (folder_kind && parents[i].kind_ptr == folder_kind) kind = "folder";
         else if (premium_kind && parents[i].kind_ptr == premium_kind) kind = "premium";
-        int kids = 0;
-        for (int c = 0; c < children_hunt.nchildren; c++) {
-            if (children_hunt.children[c].parent == i) kids++;
-        }
-        if (kids == 0 && strcmp(kind, "folder") == 0) kind = "premium";
         snprintf(parents[i].kind, sizeof(parents[i].kind), "%s", kind);
+    }
+    for (int c = 0; c < children_hunt.nchildren; c++) {
+        int owner = children_hunt.children[c].parent;
+        if (owner < 0 || owner >= nparents || strcmp(parents[owner].kind, "folder") != 0) {
+            children_hunt.children[c].parent = -1;
+        }
     }
 
     int out = 0;
@@ -2508,7 +2551,7 @@ static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, in
             if (strcmp(parents[i].kind, "folder") != 0) continue;
             mine[nmine++] = children_hunt.children[c];
         }
-        qsort(mine, (size_t)nmine, sizeof(mine[0]), cmp_child);
+        order_folder_children(pid, mine, nmine);
         for (int c = 0; c < nmine && out < max_tabs; c++) {
             LiveTab *child = &tabs[out++];
             memset(child, 0, sizeof(*child));
@@ -2517,6 +2560,7 @@ static int collect_stash_index(pid_t pid, unsigned long image, LiveTab *tabs, in
             snprintf(child->color, sizeof(child->color), "%s", parents[i].color);
             snprintf(child->kind, sizeof(child->kind), "normal");
             child->record = mine[c].addr;
+            child->inv = mine[c].inv;
         }
     }
     return out;
@@ -2988,8 +3032,9 @@ static void assign_loaded_pages(pid_t pid, unsigned long image, LiveTab *tabs, i
     memset(best_n, 0, sizeof(best_n));
     for (int s = 0; s < seen_count; s++) best_tab[s] = -1;
     for (int t = 0; t < index_count; t++) {
-        if (!heap_ptr(tabs[t].record) || tabs[t].folder[0]) continue;
-        if (is_boss_folder(tabs[t].name)) continue;
+        if (!heap_ptr(tabs[t].record) || !heap_ptr(tabs[t].inv)) continue;
+        if (strcmp(tabs[t].kind, "folder") == 0) continue;
+        if (!tabs[t].folder[0] && is_boss_folder(tabs[t].name)) continue;
         unsigned long root = tabs[t].inv;
         if (!heap_ptr(root) || in_image(image, root)) continue;
         if (!live_object(pid, image, root) && read_u64(pid, root) != image + INV_UI_VT_RVA) continue;
@@ -3084,7 +3129,7 @@ static void assign_by_tab_panel(pid_t pid, unsigned long image, LiveTab *tabs, i
     memset(anchor, 0, sizeof(anchor));
     memset(content_vt, 0, sizeof(content_vt));
     for (int t = 0; t < tabs_n; t++) {
-        if (!heap_ptr(tabs[t].inv) || tabs[t].folder[0] || strcmp(tabs[t].kind, "folder") == 0) continue;
+        if (!heap_ptr(tabs[t].inv) || strcmp(tabs[t].kind, "folder") == 0) continue;
         unsigned long content = read_u64(pid, tabs[t].inv + 0x28);
         unsigned long found = stash_panel_anchor(pid, image, content);
         int matched = 0;
@@ -3210,7 +3255,7 @@ static void assign_unlinked_pages(pid_t pid, unsigned long image, LiveTab *tabs,
         int owner = -1;
         int hits = 0;
         for (int t = 0; t < tabs_n; t++) {
-            if (chosen[t] >= 0 || tabs[t].folder[0] || strcmp(tabs[t].kind, "folder") == 0) continue;
+            if (chosen[t] >= 0 || strcmp(tabs[t].kind, "folder") == 0) continue;
             if (!tabs[t].folder[0] && is_boss_folder(tabs[t].name)) continue;
             unsigned long roots[4] = {
                 tabs[t].inv,

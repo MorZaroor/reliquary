@@ -47,6 +47,20 @@ export function formatDisplayQuote(
   return `${formatAmount(shown.amount)} ${shown.currency}`;
 }
 
+/** Table price for a stack: total, then the each price in brackets. */
+export function formatTableQuote(
+  quote: PriceQuote,
+  stackSize: number,
+  display: PriceCurrency = "divine",
+  rates: CurrencyDisplayRates = { exaltedPerDivine: null, chaosPerDivine: null },
+): string {
+  const total = formatDisplayQuote(quote, display, rates);
+  const stack = Math.max(1, stackSize);
+  if (stack <= 1) return total;
+  const shown = displayQuoteAmount(quote, display, rates);
+  return `${total} (${formatAmount(shown.amount / stack)} ${shown.currency} each)`;
+}
+
 export function formatWorthTotal(
   divine: number,
   display: PriceCurrency = "divine",

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { diffSnapshots } from "./diff.js";
 import { buildFixture } from "./fixture.js";
-import { comparePriceDesc, displayQuoteAmount, formatAmount, formatDisplayQuote, formatQuote, formatWorthTotal } from "./format.js";
+import { comparePriceDesc, displayQuoteAmount, formatAmount, formatDisplayQuote, formatQuote, formatTableQuote, formatWorthTotal } from "./format.js";
 import { exportCsv } from "./export.js";
 import { itemPriceFace } from "../renderer/itemCard.js";
 import type { ItemSnapshot } from "./types.js";
@@ -99,6 +99,8 @@ test("a small divine price displays as a readable exalted or chaos amount", () =
   assert.equal(formatDisplayQuote(quote, "exalted", rates), "0.14 exalted");
   assert.equal(formatDisplayQuote(quote, "chaos", rates), "0.0079 chaos");
   assert.equal(formatDisplayQuote(quote, "divine", rates), "0.0004 divine (≈ 0.0079 chaos)");
+  assert.equal(formatTableQuote(quote, 1, "chaos", rates), "0.0079 chaos");
+  assert.equal(formatTableQuote({ ...quote, amount: 0.0016, unitAmount: 0.0004, divine: 0.0016, chaos: 0.0316 }, 4, "chaos", rates), "0.03 chaos (0.0079 chaos each)");
   assert.deepEqual(displayQuoteAmount(quote, "exalted", rates), { amount: 0.0004 * 353.9, currency: "exalted" });
   assert.equal(formatWorthTotal(0.0004, "exalted", rates), "≈ 0.14 exalted");
   const trade: PriceQuote = { ...quote, amount: 3, currency: "exalted", divine: 0.4, exalted: 3, chaos: 48 };

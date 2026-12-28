@@ -90,7 +90,7 @@ export function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSn
   const prevByKey = new Map(previous.tabs.map((tab) => [tabKey(tab.path, tab.name), tab]));
   const incomingTabs = incoming.tabs.map((tab) => {
     const old = prevByKey.get(tabKey(tab.path, tab.name));
-    if (tab.scanned || !old?.scanned) return tab;
+    if (tab.kind === "folder" || tab.scanned || !old?.scanned) return tab;
     return { ...tab, scanned: true, cols: old.cols || tab.cols, rows: old.rows || tab.rows };
   });
   const incomingKeys = new Set(incomingTabs.map((tab) => tabKey(tab.path, tab.name)));
@@ -112,9 +112,12 @@ export function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSn
     incoming.tabs.filter((tab) => tab.scanned).map((tab) => tabKey(tab.path, tab.name)),
   );
   const idByKey = new Map(tabs.map((tab) => [tabKey(tab.path, tab.name), tab.id]));
+  const folderKeys = new Set(
+    tabs.filter((tab) => tab.kind === "folder").map((tab) => tabKey(tab.path, tab.name)),
+  );
   const kept = previous.items.flatMap((item) => {
     const key = tabKey(item.tabPath, item.tabName);
-    if (scannedNow.has(key) || !idByKey.has(key)) return [];
+    if (folderKeys.has(key) || scannedNow.has(key) || !idByKey.has(key)) return [];
     const tabId = idByKey.get(key);
     if (!tabId) return [];
     return tabId === item.tabId ? [item] : [{ ...item, tabId }];

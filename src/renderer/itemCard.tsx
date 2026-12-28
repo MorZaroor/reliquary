@@ -186,7 +186,7 @@ export function ItemThumb({ item }: { item: ItemSnapshot }) {
   const src = itemArt(displayName(item), item.baseType, item.rarity);
   if (src) return <img className="thumb" src={src} alt="" />;
   if (item.icon === "tablet" && displayName(item) === "Irradiated Tablet") return <TabletGlyph value={irradiatedValue(item)} />;
-  return null;
+  return <span className="thumb thumb-empty" aria-hidden />;
 }
 
 function TabletGlyph({ value }: { value: number | null }) {

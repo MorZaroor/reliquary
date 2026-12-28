@@ -273,6 +273,32 @@ test("a stash list refresh keeps fragment pages that were already read", () => {
   assert.equal(merged.items.some((entry) => entry.stackSize === 167 && entry.tabId === "tab-14"), true);
 });
 
+test("a folder refresh drops items that were stored on the folder itself", () => {
+  const indexTabs = Array.from({ length: 8 }, (_, index) => tab({ id: `tab-${index}`, name: index === 0 ? "Gems" : `Tab ${index}`, kind: index === 0 ? "premium" : "premium" }));
+  const previous: StashSnapshot = {
+    id: "scan-1",
+    league: "Standard",
+    capturedAt: "2026-12-21T16:24:18.291Z",
+    tabs: indexTabs,
+    items: [item("tab-0", "Gems", [])],
+  };
+  const incoming: StashSnapshot = {
+    ...previous,
+    id: "index-2",
+    tabs: [
+      tab({ id: "tab-0", name: "Gems", kind: "folder", scanned: false }),
+      tab({ id: "tab-8", name: "13", path: ["Gems"], kind: "normal", scanned: false }),
+      ...indexTabs.slice(1).map((entry) => ({ ...entry, scanned: false })),
+    ],
+    items: [],
+  };
+  const merged = mergeSnapshots(previous, incoming);
+  assert.equal(merged.tabs.find((entry) => entry.name === "Gems")?.kind, "folder");
+  assert.equal(merged.tabs.find((entry) => entry.name === "Gems")?.scanned, false);
+  assert.equal(merged.items.some((entry) => entry.tabName === "Gems"), false);
+  assert.equal(merged.tabs.some((entry) => entry.name === "13" && entry.path[0] === "Gems"), true);
+});
+
 function trialItem(partial: Partial<ItemSnapshot> & Pick<ItemSnapshot, "instanceId" | "name" | "baseType">): ItemSnapshot {
   return withPriceKey({
     tabId: "dump",

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { bridge } from "./bridge-client";
-import { comparePriceDesc, formatDisplayQuote, formatWorthTotal, snapshotWorth, summarizeWorth, tabLabel } from "../core/format";
+import { comparePriceDesc, formatDisplayQuote, formatTableQuote, formatWorthTotal, snapshotWorth, summarizeWorth, tabLabel } from "../core/format";
 import type { AppState, Hotkeys, ItemSnapshot, PriceCurrency, PriceQuote, Settings, StashTab, Strategy, VaultView } from "../core/types";
 import { displayName, ItemHover, ItemThumb, LineGroups, StashCell, type PriceDisplay } from "./itemCard";
 import { guideById, guideTitleFromUrl, parseGuideUrl } from "../core/guides";
@@ -92,20 +92,26 @@ export function App() {
   if (!state) return <main className="boot">Opening the ledger…</main>;
 
   const tabs = state.snapshot?.tabs ?? [];
-  const navTabs = tabs.filter((tab) => tab.kind !== "page");
-  const activeTab = navTabs.find((tab) => tab.id === tabId) ?? navTabs[0] ?? null;
+  const navTabs = tabs.filter((tab) => tab.kind !== "page" && tab.path.length === 0);
+  const selectedTab = tabs.find((tab) => tab.id === tabId) ?? null;
+  const activeTab = navTabs.find((tab) => tab.id === tabId)
+    ?? navTabs.find((tab) => selectedTab?.path[0] === tab.name)
+    ?? navTabs[0]
+    ?? null;
   const fragmentFolder = isFragmentFolderName(activeTab?.name);
   const bossPages = fragmentFolderPages(tabs, activeTab);
+  const folderPages = activeTab?.kind === "folder" ? tabs.filter((tab) => tab.kind !== "page" && tab.path[0] === activeTab.name) : [];
+  const openPageIds = [...bossPages, ...folderPages].map((tab) => tab.id);
   const shownItems = presentItems(state.snapshot?.items ?? [], tabs);
   const folderItems = fragmentFolder && activeTab
     ? shownItems.filter((item) => itemBelongsToFragmentFolder(item, activeTab, bossPages))
     : shownItems;
-  const items = filteredItems(folderItems, state, fragmentFolder ? null : activeTab?.id ?? null, query, rarity, priced, minPrice, fragmentFolder ? [] : bossPages.map((tab) => tab.id));
+  const items = filteredItems(folderItems, state, fragmentFolder ? null : activeTab?.id ?? null, query, rarity, priced, minPrice, fragmentFolder ? [] : openPageIds);
   const worthItems = (items: ItemSnapshot[]) => items.filter((item) => state.prices[item.priceKey] || !itemOnCurrencyTab(item, tabs));
   const whole = snapshotWorth(state.snapshot ? { ...state.snapshot, items: worthItems(shownItems) } : null, state.prices, Date.now(), state.settings.staleAfterHours);
   const tabItems = fragmentFolder && activeTab
     ? shownItems.filter((item) => itemBelongsToFragmentFolder(item, activeTab, bossPages))
-    : shownItems.filter((item) => !activeTab || item.tabId === activeTab.id);
+    : shownItems.filter((item) => openPageIds.length ? openPageIds.includes(item.tabId) : !activeTab || item.tabId === activeTab.id);
   const tabWorth = summarizeWorth(worthItems(tabItems), state.prices, Date.now(), state.settings.staleAfterHours);
   const selected = shownItems.find((item) => item.instanceId === state.selectedIds.at(-1)) ?? null;
   const unpricedHere = tabItems.filter((item) => !itemOnCurrencyTab(item, tabs) && !state.prices[item.priceKey]).map((item) => item.instanceId);
@@ -287,16 +293,20 @@ export function App() {
             <Worth title="Whole stash" summary={whole} display={priceDisplay} />
             <Worth title={activeTab ? tabLabel(activeTab.path, activeTab.name) : "Tab"} summary={tabWorth} display={priceDisplay} />
             <nav>
-              {navTabs.map((tab) => (
-                <button
-                  key={tab.id}
-                  className={`${tab.id === activeTab?.id ? "on" : ""} ${tab.scanned === false && tab.kind !== "folder" ? "dim" : ""} ${tab.path.length ? "child" : ""}`}
-                  onClick={() => setTabId(tab.id)}
-                >
-                  <i className="swatch" style={{ background: tab.color || "#6b6258" }} />
-                  {tabLabel(tab.path, tab.name)}
-                </button>
-              ))}
+              {navTabs.map((tab) => {
+                const children = tab.kind === "folder" ? tabs.filter((entry) => entry.kind !== "page" && entry.path[0] === tab.name) : [];
+                const unscanned = tab.kind === "folder" ? children.length === 0 || children.every((entry) => entry.scanned === false) : tab.scanned === false;
+                return (
+                  <button
+                    key={tab.id}
+                    className={`${tab.id === activeTab?.id ? "on" : ""} ${unscanned && tab.kind !== "folder" ? "dim" : ""}`}
+                    onClick={() => setTabId(tab.id)}
+                  >
+                    <i className="swatch" style={{ background: tab.color || "#6b6258" }} />
+                    {tab.name}
+                  </button>
+                );
+              })}
               {!tabs.length && <p className="muted">No scan stored for this league.</p>}
             </nav>
           </aside>
@@ -355,7 +365,11 @@ export function App() {
                 <FragmentBoard pages={bossPages} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} />
               ) : fragmentFolder && items.length === 0 ? (
                 <Unscanned tab={activeTab} scanning={state.scanning} />
-              ) : activeTab && (activeTab.kind === "folder" || activeTab.scanned === false) ? (
+              ) : activeTab?.kind === "folder" && state.settings.view === "grid" ? (
+                <FolderBoard pages={folderPages} items={items} prices={state.prices} selected={state.selectedIds} scanning={state.scanning} onSelect={pick} onHover={showHover} display={priceDisplay} />
+              ) : activeTab?.kind === "folder" ? (
+                <Table items={items} state={state} onSelect={pick} onHover={showHover} />
+              ) : activeTab && activeTab.scanned === false ? (
                 <Unscanned tab={activeTab} scanning={state.scanning} />
               ) : state.settings.view === "grid" && activeTab ? (
                 <Grid tab={activeTab} items={items} prices={state.prices} selected={state.selectedIds} onSelect={pick} onHover={showHover} display={priceDisplay} />
@@ -397,13 +411,6 @@ function Banner({ text, action, onAction }: { text: string; action: string; onAc
 }
 
 function Unscanned({ tab, scanning }: { tab: StashTab; scanning: boolean }) {
-  if (tab.kind === "folder") {
-    return (
-      <div className="unscanned">
-        <p>This is a folder. The pages inside it are listed under its name.</p>
-      </div>
-    );
-  }
   return (
     <div className="unscanned">
       <p>Not scanned yet</p>
@@ -425,6 +432,51 @@ function Worth({ title, summary, display }: { title: string; summary: ReturnType
   );
 }
 
+function FolderBoard({
+  pages,
+  items,
+  prices,
+  selected,
+  scanning,
+  onSelect,
+  onHover,
+  display,
+}: {
+  pages: StashTab[];
+  items: ItemSnapshot[];
+  prices: Record<string, PriceQuote>;
+  selected: string[];
+  scanning: boolean;
+  onSelect: ItemSelect;
+  onHover: (item: ItemSnapshot | null, x?: number, y?: number) => void;
+  display: PriceDisplay;
+}) {
+  if (!pages.length) {
+    return (
+      <div className="unscanned">
+        <p>Not scanned yet</p>
+        <button className="primary" onClick={() => void api.scanNow()} disabled={scanning}>
+          {scanning ? "Scanning" : "Scan now"}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="folder-pages">
+      {pages.map((page) => (
+        <section key={page.id} className="folder-page">
+          <h3>{page.name}</h3>
+          {page.scanned === false ? (
+            <p className="muted">Not scanned yet</p>
+          ) : (
+            <Grid tab={page} items={items} prices={prices} selected={selected} onSelect={onSelect} onHover={onHover} fit={false} display={display} />
+          )}
+        </section>
+      ))}
+    </div>
+  );
+}
+
 function Grid({
   tab,
   items,
@@ -432,6 +484,7 @@ function Grid({
   selected,
   onSelect,
   onHover,
+  fit = true,
   display,
 }: {
   tab: StashTab;
@@ -440,13 +493,14 @@ function Grid({
   selected: string[];
   onSelect: ItemSelect;
   onHover: (item: ItemSnapshot | null, x?: number, y?: number) => void;
+  fit?: boolean;
   display: PriceDisplay;
 }) {
   const { ref, box } = useStageBox();
   const cols = Math.max(1, tab.cols);
   const rows = Math.max(1, tab.rows);
   const visibleRows = rows > 16 ? 12 : rows;
-  const size = fitCell(box.width, box.height, cols, visibleRows);
+  const size = fit ? fitCell(box.width, box.height, cols, visibleRows) : 36;
   const placed = items.filter((item) => item.tabId === tab.id).sort((a, b) => a.y - b.y || a.x - b.x);
   const order = placed.map((item) => item.instanceId);
   useEffect(() => () => onHover(null), [onHover, tab.id]);
@@ -495,11 +549,11 @@ function Table({ items, state, onSelect, onHover }: { items: ItemSnapshot[]; sta
               onMouseLeave={() => onHover(null)}
             >
               <td>{tabLabel(item.tabPath, item.tabName)}</td>
-              <td className="item-name"><ItemThumb item={item} />{displayName(item)}</td>
+              <td className="item-name"><span className="item-line"><ItemThumb item={item} />{displayName(item)}</span></td>
               <td className={`rarity-${item.rarity.toLowerCase()}`}>{item.rarity}</td>
               <td>{item.ilvl || "—"}</td>
               <td>{item.lines.length}</td>
-              <td>{quote ? formatDisplayQuote(quote, state.settings.priceCurrency ?? "divine", state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null }) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "—" : "Unpriced"}</td>
+              <td>{quote ? formatTableQuote(quote, item.stackSize, state.settings.priceCurrency ?? "divine", state.currencyRates ?? { exaltedPerDivine: null, chaosPerDivine: null }) : itemOnCurrencyTab(item, state.snapshot?.tabs ?? []) ? "—" : "Unpriced"}</td>
               <td>
                 {item.tradeUrl && (
                   <button
