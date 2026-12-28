@@ -105,6 +105,12 @@ export interface ItemSnapshot {
   lines: ItemLine[];
   icon: ItemIcon;
   tradeUrl?: string;
+  /** Printed Area Level on Djinn Barya and Inscribed Ultimatum. */
+  areaLevel?: number;
+  /** Printed Number of Trials, read from the item. */
+  trials?: number;
+  /** Deadly, Victorious, or Cowardly when an Inscribed Ultimatum shows one. */
+  ultimatumHint?: "Deadly" | "Victorious" | "Cowardly";
 }
 
 export interface StashTab {

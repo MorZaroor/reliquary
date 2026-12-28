@@ -15,6 +15,7 @@ import type {
 } from "../core/types.js";
 import { capHistory, diffInventory, isInventoryCurrency, quoteForItem, shouldAutoPriceInventoryItem } from "../core/inventory.js";
 import { buildMarketBook, cachedUniqueQuote, isUniqueItem, itemOnCurrencyTab, marketQuoteFor, uniqueCacheKey, uniqueCacheStale } from "../core/market.js";
+import { cachedTrialQuote, isSharedTrialItem, trialCacheKey } from "../core/trials.js";
 import type { EconomySnapshot } from "../core/economy.js";
 import { withPriceKey } from "../core/fingerprint.js";
 import { DEFAULT_INVENTORY_STATE, DEFAULT_SETTINGS } from "../core/types.js";
@@ -26,6 +27,7 @@ export interface LeagueVault {
   snapshot: StashSnapshot | null;
   prices: Record<string, PriceQuote>;
   uniquePrices?: Record<string, PriceQuote>;
+  trialPrices?: Record<string, PriceQuote>;
 }
 
 export interface Persist {
@@ -150,6 +152,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
   let activeAbort: AbortController | null = null;
   let seen: StashSnapshot | null = null;
   let uniquePrices: Record<string, PriceQuote> = {};
+  let trialPrices: Record<string, PriceQuote> = {};
   let marketBook = buildMarketBook([]);
   const listeners = new Set<(state: AppState) => void>();
   const sampleReader = new FixtureSource(() => state.settings.league);
@@ -208,6 +211,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     state.snapshot = await stampTradeLinks(vault.snapshot);
     state.prices = vault.prices;
     uniquePrices = vault.uniquePrices ?? {};
+    trialPrices = vault.trialPrices ?? {};
     await applyMarketPrices();
     state.dirty = false;
     state.removed = [];
@@ -222,6 +226,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
       snapshot: state.snapshot,
       prices: state.prices,
       uniquePrices,
+      trialPrices,
     });
   }
 
@@ -241,6 +246,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     const live = marketQuoteFor(item, marketBook);
     if (live) return live;
     if (isUniqueItem(item)) return cachedUniqueQuote(item, uniquePrices, now());
+    if (isSharedTrialItem(item)) return cachedTrialQuote(item, trialPrices, now());
     return null;
   }
 
@@ -433,7 +439,15 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
     );
     const chosen = state.settings.defaultStrategy;
     const ignored = state.settings.inventoryIgnoredCells ?? [];
-    const fresh = items.filter((item) => shouldAutoPriceInventoryItem(item, ignored) && !pending.has(item.instanceId) && (force || !inventoryPriceIsUsable(item)));
+    const fresh = items.filter((item) => {
+      if (!shouldAutoPriceInventoryItem(item, ignored) || pending.has(item.instanceId)) return false;
+      const cached = quoteFromMarket(item);
+      if (cached) {
+        state.prices = { ...state.prices, [item.priceKey]: cached };
+        return false;
+      }
+      return force || !inventoryPriceIsUsable(item);
+    });
     if (!fresh.length) return;
     const needsTrade = fresh.some((item) => resolveStrategy(item, chosen) !== "ninja");
     if (needsTrade && options.ensureTradeLogin) {
@@ -535,7 +549,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
   async function priceInventoryItem(instanceId: string) {
     const item = state.inventory.snapshot?.items.find((entry) => entry.instanceId === instanceId)
       ?? state.inventory.removedHistory.find((entry) => entry.instanceId === instanceId);
-    if (!item || !item.identified || isInventoryCurrency(item)) return;
+    if (!item || !item.identified || (isInventoryCurrency(item) && !isSharedTrialItem(item))) return;
     const pending = new Set(
       state.queue.filter((job) => job.status === "waiting" || job.status === "running").map((job) => job.instanceId),
     );
@@ -584,6 +598,15 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
         }
         try {
           if (cancel) break;
+          const reused = isSharedTrialItem(item) ? cachedTrialQuote(item, trialPrices, now()) : null;
+          if (reused) {
+            state.prices = { ...state.prices, [item.priceKey]: reused };
+            job.status = "done";
+            job.error = undefined;
+            await persistCurrent();
+            emit();
+            continue;
+          }
           activeAbort = new AbortController();
           const quote = await options.pricer.price(item, {
             league: state.settings.league,
@@ -604,6 +627,11 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
           state.prices = { ...state.prices, [item.priceKey]: quote };
           if (isUniqueItem(item)) {
             uniquePrices = { ...uniquePrices, [uniqueCacheKey(item)]: quote };
+            applyQuotes([...(state.snapshot?.items ?? []), ...(state.inventory.snapshot?.items ?? [])]);
+          }
+          const trialKey = trialCacheKey(item);
+          if (trialKey) {
+            trialPrices = { ...trialPrices, [trialKey]: quote };
             applyQuotes([...(state.snapshot?.items ?? []), ...(state.inventory.snapshot?.items ?? [])]);
           }
           job.status = "done";
@@ -810,5 +838,5 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
 }
 
 export function emptyVault(): LeagueVault {
-  return { snapshot: null, prices: {}, uniquePrices: {} };
+  return { snapshot: null, prices: {}, uniquePrices: {}, trialPrices: {} };
 }

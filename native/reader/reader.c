@@ -324,6 +324,8 @@ typedef struct {
     char item_class[48];
     char icon[16];
     int x, y, w, h, ilvl, stack, identified, corrupted, tab;
+    int area_level, trials;
+    char hint[16];
     char mods[MAX_MODS][240];
     int rolls[MAX_MODS][MAX_ROLLS];
     int nrolls[MAX_MODS];
@@ -1494,6 +1496,123 @@ static int read_generated_name(pid_t pid, unsigned long mods, char *out, size_t 
     return written > 0;
 }
 
+static int trial_kind(const LiveItem *item) {
+    if (strstr(item->name, "Test of ") || strstr(item->base, "Test of ")) return 0;
+    if (strcmp(item->name, "Djinn Barya") == 0 || strcmp(item->base, "Djinn Barya") == 0) return 1;
+    if (strcmp(item->name, "Inscribed Ultimatum") == 0 || strcmp(item->base, "Inscribed Ultimatum") == 0) return 2;
+    return 0;
+}
+
+static int parse_prefixed_int(const char *text, const char *prefix) {
+    size_t n = strlen(prefix);
+    if (strncmp(text, prefix, n) != 0) return 0;
+    return atoi(text + n);
+}
+
+static void take_trial_line(LiveItem *item, const char *text) {
+    int area = parse_prefixed_int(text, "Area Level:");
+    int trials = parse_prefixed_int(text, "Number of Trials:");
+    if (area > 0 && area <= 100) item->area_level = area;
+    if (trials > 0 && trials <= 10) item->trials = trials;
+    if (strcmp(text, "Deadly") == 0 || strncmp(text, "Deadly ", 7) == 0) snprintf(item->hint, sizeof(item->hint), "Deadly");
+    else if (strcmp(text, "Victorious") == 0 || strncmp(text, "Victorious ", 11) == 0) snprintf(item->hint, sizeof(item->hint), "Victorious");
+    else if (strcmp(text, "Cowardly") == 0 || strncmp(text, "Cowardly ", 9) == 0) snprintf(item->hint, sizeof(item->hint), "Cowardly");
+}
+
+static int plausible_trials(int kind, int trials) {
+    if (kind == 1) return trials >= 1 && trials <= 4;
+    if (kind == 2) return trials >= 1 && trials <= 10;
+    return 0;
+}
+
+static void read_trial_hint(pid_t pid, unsigned long component, LiveItem *item) {
+    if (item->hint[0]) return;
+    for (unsigned off = 0x10; off <= 0x80; off += 8) {
+        unsigned long ptr = read_u64(pid, component + off);
+        char text[48];
+        int got = 0;
+        if (heap_ptr(ptr)) {
+            got = read_wstring(pid, ptr, text, sizeof(text)) || read_utf16_ascii(pid, ptr, text, sizeof(text));
+            if (!got) {
+                unsigned long nested = read_u64(pid, ptr + 0x30);
+                if (heap_ptr(nested)) got = read_wstring(pid, nested, text, sizeof(text)) || read_utf16_ascii(pid, nested, text, sizeof(text));
+            }
+        }
+        if (!got) continue;
+        take_trial_line(item, text);
+        if (item->hint[0]) return;
+    }
+}
+
+static void read_trial_component(pid_t pid, unsigned long component, int kind, LiveItem *item) {
+    if (!heap_ptr(component)) return;
+    int area = (int)read_u32(pid, component + 0x10);
+    int trials = (int)read_u32(pid, component + 0x14);
+    if (area < 1 || area > 100) area = read_u8(pid, component + 0x10);
+    if (!plausible_trials(kind, trials)) trials = read_u8(pid, component + 0x14);
+    if (area >= 1 && area <= 100 && item->area_level == 0) item->area_level = area;
+    if (plausible_trials(kind, trials) && item->trials == 0) item->trials = trials;
+    if (kind == 2) read_trial_hint(pid, component, item);
+}
+
+static void walk_trial_components(pid_t pid, unsigned long entity, unsigned long image, int kind, LiveItem *item) {
+    if (!heap_ptr(entity)) return;
+    unsigned long details = read_u64(pid, entity + 0x08);
+    if (!heap_ptr(details)) return;
+    unsigned long lookup = read_u64(pid, details + 0x28);
+    if (!heap_ptr(lookup)) return;
+    unsigned long begin = read_u64(pid, lookup + 0x28);
+    unsigned long end = read_u64(pid, lookup + 0x30);
+    if (!data_ptr(begin, image) || end <= begin) return;
+    unsigned long size = end - begin;
+    if (size > 64UL * 0x10 || size % 0x10) return;
+    unsigned long list_begin = read_u64(pid, entity + 0x10);
+    unsigned long list_end = read_u64(pid, entity + 0x18);
+    if (!heap_ptr(list_begin) || list_end <= list_begin) return;
+    unsigned long list_count = (list_end - list_begin) / 8;
+    unsigned char *buf = malloc(size);
+    if (!buf) return;
+    if (!read_mem(pid, begin, buf, size)) {
+        free(buf);
+        return;
+    }
+    for (unsigned long off = 0; off + 0x10 <= size; off += 0x10) {
+        unsigned long name_ptr = 0;
+        uint32_t index = 0;
+        memcpy(&name_ptr, buf + off, 8);
+        memcpy(&index, buf + off + 8, 4);
+        if ((unsigned long)index >= list_count) continue;
+        char name[48];
+        name[0] = '\0';
+        if (data_ptr(name_ptr, image)) {
+            if (!read_mem(pid, name_ptr, name, sizeof(name) - 1)) continue;
+            name[sizeof(name) - 1] = '\0';
+        }
+        if (!name[0]) continue;
+        unsigned long component = read_u64(pid, list_begin + (unsigned long)index * 8);
+        int named = strcmp(name, "UltimatumTrial") == 0 || strcmp(name, "Sanctum") == 0 || strcmp(name, "SanctumKey") == 0
+            || strcmp(name, "ItemisedSanctum") == 0 || strcmp(name, "SanctumTrial") == 0 || strcmp(name, "TrialCoin") == 0;
+        if (!named) continue;
+        read_trial_component(pid, component, kind, item);
+        if (item->area_level && item->trials && (kind != 2 || item->hint[0])) break;
+    }
+    free(buf);
+}
+
+static void read_trial_fields(pid_t pid, unsigned long image, unsigned long item_ptr, LiveItem *item) {
+    int kind = trial_kind(item);
+    if (!kind) return;
+    for (int i = 0; i < item->nmods; i++) take_trial_line(item, item->mods[i]);
+    static const char *names[] = {"UltimatumTrial", "Sanctum", "SanctumKey", "ItemisedSanctum", "SanctumTrial", "TrialCoin"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        unsigned long component = component_by_name(pid, item_ptr, image, names[i]);
+        if (component) read_trial_component(pid, component, kind, item);
+    }
+    if (!item->area_level || !item->trials || (kind == 2 && !item->hint[0])) {
+        walk_trial_components(pid, item_ptr, image, kind, item);
+    }
+}
+
 static int fill_item(pid_t pid, unsigned long image, unsigned long item_ptr, int x, int y, int w, int h, int tab, uint32_t id, LiveItem *out) {
     char path[180];
     if (!read_item_path(pid, item_ptr, path, sizeof(path))) return 0;
@@ -1548,6 +1667,7 @@ static int fill_item(pid_t pid, unsigned long image, unsigned long item_ptr, int
     if (base) out->corrupted = (read_u8(pid, base + 0xC7) & 0x01) != 0;
     snprintf(out->icon, sizeof(out->icon), "%s", icon_for(path, out->rarity));
     if (strstr(leaf, "SanctumKey") || strstr(leaf, "UltimatumKey")) snprintf(out->icon, sizeof(out->icon), "currency");
+    read_trial_fields(pid, image, item_ptr, out);
     return 1;
 }
 
@@ -1755,6 +1875,12 @@ static int emit_snapshot(pid_t pid, LiveTab *tabs, int ntabs, LiveItem *items, i
         emit_mod_array(out, item, 0);
         fputs("],\"icon\":", out);
         json_string(out, item->icon);
+        if (item->area_level > 0) fprintf(out, ",\"areaLevel\":%d", item->area_level);
+        if (item->trials > 0) fprintf(out, ",\"trials\":%d", item->trials);
+        if (item->hint[0]) {
+            fputs(",\"ultimatumHint\":", out);
+            json_string(out, item->hint);
+        }
         fputc('}', out);
     }
     fputs("]}}", out);
@@ -8408,6 +8534,12 @@ static int emit_inventory_meta(int stash_ui, int in_map_known, int in_map, LiveT
         emit_mod_array(out, item, 0);
         fputs("],\"icon\":", out);
         json_string(out, item->icon);
+        if (item->area_level > 0) fprintf(out, ",\"areaLevel\":%d", item->area_level);
+        if (item->trials > 0) fprintf(out, ",\"trials\":%d", item->trials);
+        if (item->hint[0]) {
+            fputs(",\"ultimatumHint\":", out);
+            json_string(out, item->hint);
+        }
         fputc('}', out);
     }
     fputs("]}}", out);
