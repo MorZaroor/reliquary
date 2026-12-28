@@ -1,3 +1,4 @@
+import { withTrialFields } from "./trials.js";
 import type { ItemLine, ItemSnapshot } from "./types.js";
 
 export type ItemDraft = Omit<ItemSnapshot, "priceKey">;
@@ -13,6 +14,9 @@ export function priceIdentity(item: ItemDraft): string {
     rarity: item.rarity,
     itemClass: item.itemClass,
     ilvl: item.ilvl,
+    areaLevel: item.areaLevel ?? null,
+    trials: item.trials ?? null,
+    ultimatumHint: item.ultimatumHint ?? null,
     corrupted: item.corrupted,
     identified: item.identified,
     implicits: item.implicits.map(lineKey).sort(),
@@ -35,5 +39,6 @@ export function priceKeyFor(item: ItemDraft): string {
 }
 
 export function withPriceKey(item: ItemDraft): ItemSnapshot {
-  return { ...item, priceKey: priceKeyFor(item) };
+  const filled = withTrialFields(item);
+  return { ...filled, priceKey: priceKeyFor(filled) };
 }

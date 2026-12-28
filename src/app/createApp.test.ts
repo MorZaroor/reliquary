@@ -3,7 +3,9 @@ import test from "node:test";
 import { createReliquaryApp, emptyVault, mergeSnapshots, type LeagueVault } from "./createApp.js";
 import { fixturePricer } from "../pricing/pricer.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
-import { DEFAULT_SETTINGS, type ItemSnapshot, type Settings, type StashSnapshot, type StashTab } from "../core/types.js";
+import { withPriceKey } from "../core/fingerprint.js";
+import { DEFAULT_SETTINGS, type ItemSnapshot, type PriceQuote, type Settings, type StashSnapshot, type StashTab } from "../core/types.js";
+import type { StashSource } from "../reader/source.js";
 
 function memoryPersist() {
   const files = new Map<string, LeagueVault>();
@@ -245,4 +247,203 @@ test("a stash list refresh keeps fragment pages that were already read", () => {
   const merged = mergeSnapshots(previous, incoming);
   assert.equal(merged.tabs.some((entry) => entry.id === "tab-14" && entry.name === "Fragments"), true);
   assert.equal(merged.items.some((entry) => entry.stackSize === 167 && entry.tabId === "tab-14"), true);
+});
+
+function trialItem(partial: Partial<ItemSnapshot> & Pick<ItemSnapshot, "instanceId" | "name" | "baseType">): ItemSnapshot {
+  return withPriceKey({
+    tabId: "dump",
+    tabName: "Dump",
+    tabPath: [],
+    x: 0,
+    y: 0,
+    w: 1,
+    h: 1,
+    rarity: "Normal",
+    itemClass: "Sanctum",
+    ilvl: 80,
+    stackSize: 1,
+    identified: true,
+    corrupted: false,
+    implicits: [],
+    lines: [],
+    icon: "currency",
+    areaLevel: 75,
+    trials: 4,
+    ...partial,
+  });
+}
+
+function trialSnapshot(items: ItemSnapshot[], tabName = "Dump"): StashSnapshot {
+  return {
+    id: "trial-scan",
+    league: "Standard",
+    capturedAt: "2026-12-20T00:00:00.000Z",
+    tabs: [{ id: "dump", name: tabName, path: [], cols: 12, rows: 12, color: "#ffffff", kind: "premium", scanned: true }],
+    items,
+  };
+}
+
+function countingPricer() {
+  const priced: string[] = [];
+  return {
+    priced,
+    pricer: {
+      async price(item: ItemSnapshot): Promise<PriceQuote> {
+        priced.push(item.instanceId);
+        return {
+          priceKey: item.priceKey,
+          source: "fixture",
+          strategy: "trade_simple",
+          amount: 7,
+          currency: "exalted",
+          unitAmount: 7,
+          divine: null,
+          exalted: 7,
+          chaos: 112,
+          confidence: "low",
+          listingCount: 1,
+          linesUsed: [],
+          linesSkipped: [],
+          pricedAt: "2026-12-20T00:00:00.000Z",
+          note: "trial",
+        };
+      },
+    },
+  };
+}
+
+test("a second identical Djinn Barya reuses the saved price instead of searching again", async () => {
+  const first = trialItem({ instanceId: "barya-1", name: "Djinn Barya", baseType: "Djinn Barya" });
+  const second = trialItem({ instanceId: "barya-2", name: "Djinn Barya", baseType: "Djinn Barya", x: 1 });
+  const reader: StashSource = {
+    mode: "linux",
+    async poll() {
+      return { state: "open", snapshot: trialSnapshot([first, second]) };
+    },
+  };
+  const { priced, pricer } = countingPricer();
+  const persist = memoryPersist();
+  const app = createReliquaryApp({
+    reader,
+    pricer,
+    persist,
+    settings: settings({ scanMode: "manual" }),
+    now: () => Date.parse("2026-12-20T01:00:00.000Z"),
+  });
+  await app.scanNow();
+  await app.enqueueItems([first.instanceId, second.instanceId], "trade_simple");
+  assert.deepEqual(priced, ["barya-1"]);
+  const vault = app.getState();
+  const scannedFirst = vault.snapshot?.items.find((item) => item.instanceId === "barya-1");
+  const scannedSecond = vault.snapshot?.items.find((item) => item.instanceId === "barya-2");
+  assert.ok(scannedFirst && scannedSecond);
+  assert.equal(vault.prices[scannedFirst.priceKey]?.amount, 7);
+  assert.equal(vault.prices[scannedSecond.priceKey]?.amount, 7);
+  const saved = await persist.load("Standard");
+  assert.equal(Object.keys(saved.trialPrices ?? {}).length, 1);
+
+  const later = countingPricer();
+  const reused = createReliquaryApp({
+    reader,
+    pricer: later.pricer,
+    persist,
+    settings: settings({ scanMode: "manual" }),
+    now: () => Date.parse("2026-12-21T01:00:00.000Z"),
+  });
+  reused.start();
+  for (let i = 0; i < 50 && !reused.getState().lastScanAt; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await reused.scanNow();
+  const again = reused.getState().snapshot?.items.find((item) => item.instanceId === "barya-2");
+  assert.ok(again);
+  await reused.enqueueItems([again.instanceId], "trade_simple");
+  assert.deepEqual(later.priced, []);
+  assert.equal(reused.getState().prices[again.priceKey]?.amount, 7);
+  reused.stop();
+});
+
+test("Djinn Baryas with a different Area Level or trial count are priced separately", async () => {
+  const first = trialItem({ instanceId: "barya-1", name: "Djinn Barya", baseType: "Djinn Barya" });
+  const otherArea = trialItem({ instanceId: "barya-2", name: "Djinn Barya", baseType: "Djinn Barya", areaLevel: 60, trials: 3, x: 1 });
+  const reader: StashSource = {
+    mode: "linux",
+    async poll() {
+      return { state: "open", snapshot: trialSnapshot([first, otherArea]) };
+    },
+  };
+  const { priced, pricer } = countingPricer();
+  const app = createReliquaryApp({
+    reader,
+    pricer,
+    persist: memoryPersist(),
+    settings: settings({ scanMode: "manual" }),
+    now: () => Date.parse("2026-12-20T01:00:00.000Z"),
+  });
+  await app.scanNow();
+  await app.enqueueItems([first.instanceId, otherArea.instanceId], "trade_simple");
+  assert.deepEqual(priced, ["barya-1", "barya-2"]);
+});
+
+test("in-progress Test of Strength Baryas are not given a shared trial price", async () => {
+  const first = trialItem({ instanceId: "run-1", name: "Test of Strength Barya", baseType: "Test of Strength Barya", trials: 1 });
+  const second = trialItem({ instanceId: "run-2", name: "Test of Strength Barya", baseType: "Test of Strength Barya", trials: 1, x: 1 });
+  const reader: StashSource = {
+    mode: "linux",
+    async poll() {
+      return { state: "open", snapshot: trialSnapshot([first, second]) };
+    },
+  };
+  const { priced, pricer } = countingPricer();
+  const app = createReliquaryApp({
+    reader,
+    pricer,
+    persist: memoryPersist(),
+    settings: settings({ scanMode: "manual" }),
+  });
+  await app.scanNow();
+  await app.enqueueItems([first.instanceId, second.instanceId], "trade_simple");
+  assert.deepEqual(priced, ["run-1", "run-2"]);
+});
+
+test("inventory Djinn Baryas reuse a vault trial price", async () => {
+  const vaultItem = trialItem({ instanceId: "barya-1", name: "Djinn Barya", baseType: "Djinn Barya" });
+  const bagItem = trialItem({
+    instanceId: "bag-1",
+    name: "Djinn Barya",
+    baseType: "Djinn Barya",
+    tabId: "inv-main",
+    tabName: "Inventory",
+  });
+  const reader: StashSource = {
+    mode: "linux",
+    async poll() {
+      return { state: "open", snapshot: trialSnapshot([vaultItem]) };
+    },
+    async pollInventory() {
+      return {
+        state: "inventory",
+        stashUiOpen: false,
+        inMap: true,
+        snapshot: trialSnapshot([bagItem], "Inventory"),
+      };
+    },
+  };
+  const { priced, pricer } = countingPricer();
+  const app = createReliquaryApp({
+    reader,
+    pricer,
+    persist: memoryPersist(),
+    settings: settings({ scanMode: "manual", inventoryWatch: "auto_map" }),
+    now: () => Date.parse("2026-12-20T01:00:00.000Z"),
+  });
+  await app.scanNow();
+  await app.enqueueItems([vaultItem.instanceId], "trade_simple");
+  assert.deepEqual(priced, ["barya-1"]);
+  await app.forceInventoryCheck();
+  await app.priceInventoryItem("bag-1");
+  assert.deepEqual(priced, ["barya-1"]);
+  const bag = app.getState().inventory.snapshot?.items.find((item) => item.instanceId === "bag-1");
+  assert.ok(bag);
+  assert.equal(app.getState().prices[bag.priceKey]?.amount, 7);
 });

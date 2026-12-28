@@ -94,13 +94,15 @@ export class VaultFiles {
       const snapshot = snapshotRow ? (JSON.parse(String(snapshotRow.body)) as StashSnapshot | null) : null;
       const prices: Record<string, PriceQuote> = {};
       const uniquePrices: Record<string, PriceQuote> = {};
+      const trialPrices: Record<string, PriceQuote> = {};
       for (const row of priceRows) {
         const key = String(row.price_key);
         const quote = JSON.parse(String(row.body)) as PriceQuote;
         if (key.startsWith("unique:")) uniquePrices[key.slice("unique:".length)] = quote;
+        else if (key.startsWith("trial:")) trialPrices[key.slice("trial:".length)] = quote;
         else prices[key] = quote;
       }
-      return { snapshot, prices, uniquePrices };
+      return { snapshot, prices, uniquePrices, trialPrices };
     } finally {
       db.close();
     }
@@ -128,6 +130,13 @@ export class VaultFiles {
         db.run("INSERT OR REPLACE INTO prices (league, price_key, body) VALUES (?, ?, ?)", [
           league,
           `unique:${priceKey}`,
+          JSON.stringify(quote),
+        ]);
+      }
+      for (const [priceKey, quote] of Object.entries(vault.trialPrices ?? {})) {
+        db.run("INSERT OR REPLACE INTO prices (league, price_key, body) VALUES (?, ?, ?)", [
+          league,
+          `trial:${priceKey}`,
           JSON.stringify(quote),
         ]);
       }

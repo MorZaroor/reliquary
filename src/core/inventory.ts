@@ -1,5 +1,6 @@
 import { diffSnapshots } from "./diff.js";
 import { isTabletItem } from "./strategy.js";
+import { isSharedTrialItem } from "./trials.js";
 import type { ItemSnapshot, PriceQuote, StashSnapshot } from "./types.js";
 
 const CURRENCY_CLASSES = new Set(["currency", "stackablecurrency", "map", "mapfragment", "atlasregionupgradeitem"]);
@@ -31,7 +32,9 @@ export function itemIsIgnored(item: ItemSnapshot, ignored: Iterable<string> | un
 }
 
 export function shouldAutoPriceInventoryItem(item: ItemSnapshot, ignored?: Iterable<string>): boolean {
-  return item.identified && !isInventoryCurrency(item) && !itemIsIgnored(item, ignored);
+  if (!item.identified || itemIsIgnored(item, ignored)) return false;
+  if (isSharedTrialItem(item)) return true;
+  return !isInventoryCurrency(item);
 }
 
 export function inventoryInstanceKey(item: ItemSnapshot): string {
