@@ -19,6 +19,7 @@ import { cachedTrialQuote, isSharedTrialItem, trialCacheKey } from "../core/tria
 import type { EconomySnapshot } from "../core/economy.js";
 import { withPriceKey } from "../core/fingerprint.js";
 import { DEFAULT_INVENTORY_STATE, DEFAULT_SETTINGS } from "../core/types.js";
+import { remapItemsToTabs, tabKey, unusedTabId } from "../core/vaultFilter.js";
 import type { Pricer } from "../pricing/pricer.js";
 import { FixtureSource } from "../reader/fixtureSource.js";
 import type { StashSource } from "../reader/source.js";
@@ -77,10 +78,6 @@ export interface CreateAppOptions {
   marketSnapshots?: (league: string) => Promise<import("../core/economy.js").EconomySnapshot[]>;
 }
 
-function tabKey(path: string[], name: string): string {
-  return [...path, name].join("\0");
-}
-
 function isLiveIndex(snapshot: StashSnapshot | null): boolean {
   return !!snapshot && snapshot.tabs.length >= 8 && snapshot.tabs.some((tab) => !!tab.color);
 }
@@ -98,7 +95,18 @@ export function mergeSnapshots(previous: StashSnapshot | null, incoming: StashSn
   });
   const incomingKeys = new Set(incomingTabs.map((tab) => tabKey(tab.path, tab.name)));
   // The live stash list does not include fragment pages. Keep pages already read this session.
-  const retainedPages = previous.tabs.filter((tab) => tab.kind === "page" && !incomingKeys.has(tabKey(tab.path, tab.name)));
+  // Scanner tab ids are the current list index, so a retained page must not keep an id that
+  // now belongs to another stash after the list grows or reorders.
+  const usedIds = new Set(incomingTabs.map((tab) => tab.id));
+  const retainedPages = previous.tabs
+    .filter((tab) => tab.kind === "page" && !incomingKeys.has(tabKey(tab.path, tab.name)))
+    .map((tab) => {
+      if (!usedIds.has(tab.id)) {
+        usedIds.add(tab.id);
+        return tab;
+      }
+      return { ...tab, id: unusedTabId(usedIds) };
+    });
   const tabs = [...incomingTabs, ...retainedPages];
   const scannedNow = new Set(
     incoming.tabs.filter((tab) => tab.scanned).map((tab) => tabKey(tab.path, tab.name)),
@@ -382,7 +390,7 @@ export function createReliquaryApp(options: CreateAppOptions): ReliquaryApp {
       });
       const tabsChanged = JSON.stringify(quiet.tabs) !== JSON.stringify(current.tabs);
       if (tabsChanged) {
-        state.snapshot = { ...current, tabs: quiet.tabs };
+        state.snapshot = { ...current, tabs: quiet.tabs, items: remapItemsToTabs(current.items, quiet.tabs) };
         await persistCurrent();
       }
       const base = state.snapshot ?? current;
